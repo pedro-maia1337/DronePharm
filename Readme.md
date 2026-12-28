@@ -1,444 +1,230 @@
 # DronePharm
 
-Sistema de roteirizacao e entrega de medicamentos via drones autonomos, com API FastAPI, algoritmos de otimizacao, telemetria em tempo real e backend preparado para integracao com dashboard web.
+**Otimização de rotas e gestão de entregas de medicamentos por drones em áreas urbanas.**
 
-[![Python](https://img.shields.io/badge/Python-3.11-blue?logo=python)](https://python.org)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-green?logo=fastapi)](https://fastapi.tiangolo.com)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-blue?logo=postgresql)](https://postgresql.org)
-[![Docker](https://img.shields.io/badge/Docker-ready-blue?logo=docker)](https://docker.com)
+[![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://python.org)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://postgresql.org)
+[![NetMob 2026](https://img.shields.io/badge/NetMob%202026-p%C3%B4ster%20aceito-6A1B9A)](#publicação-científica)
 
----
+O DronePharm é o backend de um sistema de logística aérea para o abastecimento de farmácias. Ele recebe pedidos, calcula rotas que respeitam os limites físicos do drone e os prazos de cada entrega, e acompanha as missões em tempo real.
 
-## Visao Geral
+O projeto resultou em artigo aceito na conferência internacional **NetMob 2026** (sessão de pôsteres, Niterói, RJ), como pesquisa em andamento.
 
-O DronePharm recebe pedidos, calcula rotas com Clarke-Wright + Algoritmo Genetico, registra missao no banco, recebe telemetria em tempo real e expoe dados para dashboards, integracoes embarcadas e ferramentas operacionais.
+## Sumário
 
-Fluxo principal:
+- [Publicação científica](#publicação-científica)
+- [Contexto e problema](#contexto-e-problema)
+- [Resultados](#resultados)
+- [Como funciona](#como-funciona)
+- [Modelo de otimização](#modelo-de-otimização)
+- [Arquitetura](#arquitetura)
+- [Stack](#stack)
+- [Decisões técnicas](#decisões-técnicas)
+- [Limitações e próximos passos](#limitações-e-próximos-passos)
+- [Autores e agradecimentos](#autores-e-agradecimentos)
 
-1. `POST /api/v1/pedidos/` registra pedidos.
-2. `POST /api/v1/rotas/calcular` executa o pipeline de roteirizacao.
-3. `POST /api/v1/telemetria/` recebe snapshots do drone ou simulador.
-4. WebSockets distribuem telemetria, alertas e status da frota.
-5. Endpoints de historico e mapa expoem dados para visualizacao e analise.
+## Publicação científica
 
----
+> **Using UAVs To Improve The Logistics Of Medical Supply Transport In Urban Areas**
+> Pedro Henrique Cardoso Maia, Gabriel Ferreira Pereira, Felipe de Castro Belém e Humberto T. Marques-Neto
+> Departamento de Ciência da Computação, PUC Minas
+> NetMob 2026, sessão de pôsteres, Niterói, RJ, Brasil
 
-## Funcionalidades
+Pedro Henrique Cardoso Maia, autor deste repositório, é coautor do artigo. O texto apresenta a formulação do problema, o método híbrido de otimização e a comparação entre a entrega por drone e o transporte urbano convencional.
 
-- Roteirizacao com restricoes de capacidade, autonomia, vento e prioridade.
-- API REST para pedidos, rotas, drones, farmacias, frota, clima, logs e historico.
-- WebSocket para telemetria global, por drone, alertas e frota.
-- Mapa orientado a dashboard via JSON/GeoJSON.
-- Seguranca para escrita REST por token e autenticacao de WebSocket por `WS_TOKEN`.
-- Rate limit defensivo para endpoints caros ou sensiveis.
-- Logs estruturados, trilha de rastreabilidade e historico de entregas.
-- Simulacao de voo para validar o pipeline sem hardware fisico.
+## Contexto e problema
 
----
+O Programa Farmácia Popular do Brasil é a maior iniciativa de acesso a medicamentos do país. Na Região Metropolitana de Belo Horizonte (RMBH), o relevo acidentado e as chuvas intensas favorecem deslizamentos e bloqueios de vias. Essas interrupções comprometem o tratamento contínuo de doenças crônicas, como diabetes e hipertensão.
+
+Drones contornam os bloqueios terrestres, mas têm carga e bateria limitadas e são sensíveis ao vento. O problema é decidir **quais pedidos agrupar em cada voo e em que ordem entregá-los**, considerando tempo, energia, distância e prioridade clínica.
+
+O artigo modela essa decisão como uma extensão do *Vehicle Routing Problem* (VRP) para drones, com restrições de capacidade e janelas de tempo (VRP-D-TW-C).
+
+## Resultados
+
+O experimento usou 20 pedidos distribuídos pela RMBH, com localizações extraídas do cadastro público de estabelecimentos credenciados ao Farmácia Popular. As rotas aéreas foram comparadas, em simulação, com rotas equivalentes na malha viária.
+
+| Métrica | Transporte urbano | Drone | Redução |
+|---|---:|---:|---:|
+| Distância percorrida | 65,60 km | 34,65 km | **47,2%** |
+| Custo estimado | R$ 40,67 | R$ 5,44 | **86,6%** |
+| Emissão direta de CO₂ | 15,15 kg | 0 kg | **100%** |
+
+<p align="center">
+  <img src="docs/assets/comparacao-rotas.jpeg" alt="Mapa de Belo Horizonte comparando a rota urbana, em azul, com a rota do drone, em vermelho tracejado" width="520">
+  <br>
+  <sub>Comparação entre as rotas do drone e do transporte urbano. Mapa base © colaboradores do OpenStreetMap.</sub>
+</p>
+
+O transporte terrestre continua sendo a melhor opção em zonas de exclusão aérea, em condições climáticas severas e quando a demanda excede a carga do drone.
+
+## Como funciona
+
+1. **Pedido:** é registrado com localização, peso, prioridade e janela de entrega.
+2. **Condições de voo:** o sistema consulta vento e visibilidade. Também consulta o relevo para definir a altitude da missão.
+3. **Roteirização:** os pedidos são agrupados em voos viáveis, e a ordem das entregas é otimizada.
+4. **Despacho:** a rota é atribuída a um drone, e seus pedidos avançam de estado.
+5. **Acompanhamento:** a telemetria atualiza posição, bateria e progresso, e é distribuída por WebSocket.
+6. **Histórico:** cada entrega concluída alimenta os indicadores de desempenho e a trilha de rastreabilidade.
+
+O ciclo de vida do pedido segue uma máquina de estados explícita. O diagrama mostra as transições principais:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> pendente
+    pendente --> calculado: rota calculada
+    calculado --> despachado: missão iniciada
+    despachado --> em_voo: movimento confirmado
+    em_voo --> entregue
+    pendente --> cancelado
+    calculado --> cancelado
+    calculado --> pendente: rota abortada
+    despachado --> pendente: rota abortada
+    em_voo --> pendente: rota abortada
+    entregue --> [*]
+    cancelado --> [*]
+```
+
+## Modelo de otimização
+
+A solução combina uma heurística construtiva com uma metaheurística de melhoria:
+
+```mermaid
+flowchart LR
+    A[Pedidos e depósito] --> B[Matriz de distâncias<br/>Haversine]
+    B --> C[Clarke-Wright<br/>agrupa pedidos em voos]
+    C --> D[Algoritmo Genético<br/>reordena cada voo]
+    D --> E[Rotas otimizadas]
+    V[Verificador de restrições] -.-> C
+    V -.-> D
+```
+
+**Clarke-Wright.** Parte de uma rota por pedido e une as que geram maior economia de distância, desde que o resultado seja viável:
+
+$$s(i,j) = d(0,i) + d(0,j) - d(i,j)$$
+
+**Algoritmo Genético.** Refina a sequência de cada voo. A população inicial contém a solução de Clarke-Wright e permutações aleatórias dela.
+
+| Componente | Configuração |
+|---|---|
+| População e gerações | 100 indivíduos, até 500 gerações |
+| Seleção | Torneio (k = 3), com 10% de elitismo |
+| Cruzamento | *Order Crossover* (OX), probabilidade de 85% |
+| Mutação | 2-opt, troca ou reinserção, probabilidade de 15% |
+| Parada antecipada | 50 gerações sem melhora |
+
+**Função objetivo.** Cada termo é normalizado por um valor de referência antes da ponderação:
+
+$$C = 0{,}35\,\hat{T} + 0{,}25\,\hat{E} + 0{,}20\,\hat{D} + 0{,}20\,\hat{P}$$
+
+$\hat{T}$ é o tempo, $\hat{E}$ a energia, $\hat{D}$ a distância e $\hat{P}$ a penalidade por atraso. A energia cresce com a carga e com o vento acima de 5 m/s. O atraso é ponderado pela prioridade do pedido.
+
+**Restrições.** Uma rota só é viável se respeitar a capacidade de carga, a autonomia ajustada ao vento, o prazo dos pedidos urgentes e o limite operacional de vento de 12 m/s.
+
+| Prioridade | Janela de referência | Peso do atraso |
+|---|---:|---:|
+| Urgente | 1 h | 3,0 |
+| Normal | 4 h | 1,0 |
+| Reabastecimento | 24 h | 0,5 |
 
 ## Arquitetura
 
-Camadas principais:
-
-- `models/`: dominio puro usado pelos algoritmos.
-- `bd/models.py`: camada ORM do banco.
-- `bd/repositories/`: persistencia e consultas.
-- `algorithms/`: Clarke-Wright, GA, 2-opt, custo e matriz de distancias.
-- `constraints/`: verificacao de capacidade, autonomia e vento.
-- `server/`: API FastAPI, middlewares, schemas, seguranca e WebSocket.
-- `replanning/`: monitoramento e replanejamento.
-- `simulation/`: simulacao de voo.
-- `communication/`: integracao MAVLink.
-- `apis/`: integracoes externas como clima e elevacao.
-- `view/`: apoio de visualizacao local.
-
-Middlewares HTTP ativos:
-
-- `LoggingMiddleware`
-- configuracao de CORS
-- `RateLimitMiddleware`
-- `ErrorHandlerMiddleware`
-
----
-
-## Estrutura do Projeto
-
-```text
-DronePharm/
-|-- algorithms/
-|-- apis/
-|-- bd/
-|   |-- database.py
-|   |-- models.py
-|   `-- repositories/
-|-- communication/
-|-- config/
-|   `-- settings.py
-|-- constraints/
-|-- models/
-|-- replanning/
-|-- server/
-|   |-- app.py
-|   |-- middleware/
-|   |-- routers/
-|   |-- schemas/
-|   |-- security/
-|   `-- websocket/
-|-- simulation/
-|-- tests/
-|-- view/
-|-- docker-compose.yml
-|-- docker-compose.test.yml
-|-- main.py
-|-- Readme.md
-`-- requirements.txt
+```mermaid
+flowchart TB
+    CL[Dashboard e sistemas externos] <-->|REST e WebSocket| API
+    DR[Drone ou simulador] -->|Telemetria| API
+    API[API FastAPI<br/>autenticação, validação e limites] --> SV[Serviços<br/>roteirização, despacho e telemetria]
+    SV --> ALG[Algoritmos e restrições]
+    SV --> DOM[Domínio<br/>estados do pedido]
+    SV --> REP[Repositórios]
+    REP --> DB[(PostgreSQL)]
+    SV --> EXT[OpenWeatherMap e OpenTopoData]
 ```
 
-Suites de teste atuais:
+| Diretório | Responsabilidade |
+|---|---|
+| `algorithms/` | Distâncias, função de custo, Clarke-Wright, Algoritmo Genético e 2-opt |
+| `constraints/` | Verificação das restrições operacionais |
+| `domain/`, `models/` | Estados do pedido e entidades usadas pelos algoritmos |
+| `server/` | API, serviços, segurança, middlewares e WebSocket |
+| `bd/` | Mapeamento objeto-relacional e repositórios |
+| `apis/` | Clientes de clima e elevação |
+| `simulation/` | Simulação de voo |
+| `communication/` | Envio de missões e comandos por MAVLink |
+| `replanning/` | Monitoramento de voo, alertas e retorno de emergência |
+| `view/` | Geração de mapas para análise |
+| `tests/` | Testes de algoritmos, modelos, API e segurança |
 
-- `tests/test_suite_distancia.py`
-- `tests/test_suite_algoritmos.py`
-- `tests/test_suite_modelos.py`
-- `tests/test_suite_api.py`
-- `tests/test_api_contract_updates.py`
-- `tests/test_security_hardening.py`
-- `tests/test_rest_auth_and_frota_sql.py`
+### Interfaces
 
----
+A API REST (`/api/v1`) cobre pedidos, rotas, drones, frota, farmácias, telemetria, monitoramento, clima, mapa, histórico e logs. Os canais WebSocket transmitem telemetria (global ou por drone), alertas, situação da frota e eventos de pedidos.
 
-## Configuracao
+## Stack
 
-Crie ou atualize o seu arquivo `.env` na raiz do projeto com as variaveis necessarias para banco, seguranca e integracoes.
+| Camada | Tecnologia | Papel no projeto |
+|---|---|---|
+| Linguagem | Python 3.11 | Une otimização numérica e serviço web na mesma base |
+| API | FastAPI, Pydantic e Uvicorn | REST, WebSocket, validação e documentação OpenAPI |
+| Otimização | NumPy | Cálculo vetorizado das matrizes de distância e de economia |
+| Persistência | PostgreSQL 16, SQLAlchemy 2 (assíncrono) e asyncpg | Pedidos, rotas, telemetria e histórico |
+| Dados externos | OpenWeatherMap e OpenTopoData (SRTM 30 m) | Condições de vento e altitude do terreno |
+| Comunicação com o drone | MAVLink (pymavlink) | Protocolo aberto para controladoras de voo |
+| Visualização | GeoJSON e Folium | Dados para o dashboard e mapas de análise |
+| Qualidade | pytest e HTTPX | Testes automatizados |
+| Infraestrutura | Docker e Azure Database for PostgreSQL | Empacotamento e banco gerenciado |
 
-Exemplo minimo:
+## Decisões técnicas
 
-```env
-AZURE_PG_HOST=seu-servidor.postgres.database.azure.com
-AZURE_PG_USER=seu_usuario
-AZURE_PG_PASSWORD=sua_senha
-AZURE_PG_DATABASE=dronepharm
-AZURE_PG_PORT=5432
-AZURE_PG_SSL=require
+**Heurística híbrida em vez de método exato.** O VRP é NP-difícil, e o custo de uma solução exata cresce rapidamente com o número de pedidos. O Clarke-Wright fornece rapidamente uma solução inicial, e o Algoritmo Genético a refina. Em troca, não há garantia de ótimo global.
 
-OPENWEATHER_API_KEY=
+**Algoritmos próprios.** Clarke-Wright, Algoritmo Genético e 2-opt foram implementados no projeto. Isso mantém operadores, penalidades e critérios de parada sob controle, o que facilita a experimentação e a análise dos resultados.
 
-API_PORT=8000
-CORS_MODE=development
+**Otimização independente por voo.** O Clarke-Wright define o agrupamento, e o Algoritmo Genético altera apenas a ordem interna de cada voo. O espaço de busca diminui, mas pedidos não são redistribuídos entre voos nessa etapa.
 
-WS_TOKEN=defina-um-token-forte
-WS_INFO_REQUIRE_AUTH=false
+**Restrições como penalidades na evolução.** O Clarke-Wright só aceita uniões viáveis. O Algoritmo Genético admite soluções inviáveis com penalidade alta, o que preserva a diversidade da população sem favorecê-las.
 
-REST_AUTH_ENABLED=false
-REST_WRITE_TOKEN=defina-um-token-forte
-REST_ADMIN_TOKEN=defina-um-token-forte
-REST_INGEST_TOKEN=defina-um-token-forte
+**Distância de Haversine.** O drone voa em linha quase reta entre os pontos, então a distância geodésica é uma boa aproximação e dispensa um serviço de rotas viárias.
 
-RATE_LIMIT_ENABLED=false
-RATE_LIMIT_ROTAS_CALCULAR_PER_MINUTE=5
-RATE_LIMIT_LOGS_POST_PER_MINUTE=30
-LOG_DADOS_JSON_MAX_BYTES=16384
+**Atraso calculado por entrega.** A penalidade considera o tempo estimado até cada parada, e não a duração total do voo. Assim, entregas feitas no início da rota não são penalizadas indevidamente.
 
-EXPOSE_INTERNAL_ERROR_DETAIL=true
+**Máquina de estados centralizada.** Todas as transições de pedido passam pela mesma validação. API, telemetria e simulador não conseguem levar um pedido a um estado inconsistente.
 
-PGADMIN_DEFAULT_EMAIL=admin@dronepharm.local
-PGADMIN_DEFAULT_PASSWORD=defina-uma-senha-forte
-```
+**Tolerância a falhas externas.** Clima e elevação usam cache de 5 minutos e 24 horas, respectivamente. Sem dados de elevação, a missão adota uma altitude padrão. Sem dados de clima, o cálculo assume vento zero, e as condições precisam ser verificadas por outro meio antes do voo.
 
-Para ambiente de producao, o recomendado e:
+**Simulador no mesmo fluxo da telemetria real.** Os dados simulados passam pelo mesmo processamento dos dados enviados por um drone. Isso permite validar o sistema de ponta a ponta sem hardware.
 
-- `CORS_MODE=production`
-- `REST_AUTH_ENABLED=true`
-- `WS_INFO_REQUIRE_AUTH=true`
-- `RATE_LIMIT_ENABLED=true`
-- `EXPOSE_INTERNAL_ERROR_DETAIL=false`
+**WebSocket em memória.** Dispensa um *broker* de mensagens e simplifica a operação, mas limita o serviço a um único processo. A aplicação verifica essa condição ao iniciar e recusa configurações com vários *workers*.
 
----
+**Segurança por escopo.** Tokens distintos separam escrita, administração e ingestão de dados. A API também conta com limite de requisições, ocultação de segredos nos logs e supressão de detalhes internos de erro em produção.
 
-## Execucao via Docker
+## Limitações e próximos passos
 
-Subir somente a API:
+- Os resultados vêm de simulação e ainda não foram validados em voos reais.
+- O experimento cobre um único depósito e 20 pedidos.
+- Os módulos de MAVLink e de monitoramento embarcado ainda não estão integrados ao fluxo da API.
+- O replanejamento automático de rotas durante o voo ainda não está implementado.
+- A operação real depende de regulamentação do espaço aéreo e de infraestrutura de recarga.
 
-```powershell
-docker compose build api
-docker compose up api
-```
+Os próximos passos da pesquisa são ampliar o número de pedidos, incluir múltiplos depósitos e modelos de drone, e usar dados meteorológicos e telemetria para replanejar rotas durante a missão.
 
-Modo background:
+## Autores e agradecimentos
 
-```powershell
-docker compose up -d api
-```
+- **Pedro Henrique Cardoso Maia**, PUC Minas
+- **Gabriel Ferreira Pereira**, PUC Minas
+- **Felipe de Castro Belém**, PUC Minas
+- **Humberto T. Marques-Neto**, PUC Minas
 
-URLs locais:
+Os autores do artigo agradecem à PUC Minas, ao conselho estudantil de Ciência da Computação, à FAPEMIG, ao CNPq e à CAPES.
 
-- API: `http://localhost:8000`
-- Swagger UI: `http://localhost:8000/docs`
-- ReDoc: `http://localhost:8000/redoc`
-- Health: `http://localhost:8000/health`
+## Referências
 
-### pgAdmin opcional
+- Clarke, G.; Wright, J. W. *Scheduling of Vehicles from a Central Depot to a Number of Delivery Points*. Operations Research, v. 12, n. 4, p. 568–581, 1964.
+- Potvin, J.-Y. *Genetic algorithms for the vehicle routing problem*. 1996.
+- Chen, Y.-H. et al. [*Drone-based medication delivery for rural, flood-prone coastal communities*](https://doi.org/10.1371/journal.pone.0333696). PLOS ONE, v. 20, n. 10, 2025.
+- Ministério da Saúde. [Localizador de farmácias do Programa Farmácia Popular](https://infoms.saude.gov.br/extensions/SEIDIGI_DEMAS_PFPB_ENDERECOS/index.html).
 
-O servico `pgadmin` sobe apenas com profile `tools`, e agora exige `PGADMIN_DEFAULT_PASSWORD` no `.env`.
+## Licença
 
-```powershell
-docker compose --profile tools up
-```
-
-Se `PGADMIN_DEFAULT_PASSWORD` nao estiver definido, o Compose falha cedo por seguranca.
-
----
-
-## Execucao Local
-
-Requer Python 3.11.
-
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-uvicorn server.app:app --reload --host 0.0.0.0 --port 8000
-```
-
----
-
-## API REST
-
-Base local: `http://localhost:8000`
-
-Principais grupos:
-
-- `/api/v1/pedidos`
-- `/api/v1/rotas`
-- `/api/v1/drones`
-- `/api/v1/farmacias`
-- `/api/v1/frota`
-- `/api/v1/telemetria`
-- `/api/v1/clima`
-- `/api/v1/historico`
-- `/api/v1/mapa`
-- `/api/v1/logs`
-
-### Autenticacao para escrita REST
-
-As rotas de escrita podem exigir autenticacao por token quando `REST_AUTH_ENABLED=true`.
-
-Headers aceitos:
-
-- `Authorization: Bearer <token>`
-- `X-API-Token: <token>`
-
-Escopos usados pelo backend:
-
-- `write`: operacoes normais de escrita, como pedidos e calculo de rotas.
-- `admin`: operacoes sensiveis ou administrativas.
-- `ingest`: telemetria e logs recebidos de sistemas externos.
-
-Exemplos:
-
-```bash
-curl -X POST "http://localhost:8000/api/v1/pedidos/" \
-  -H "Authorization: Bearer <REST_WRITE_TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d "{\"coordenada\":{\"latitude\":-19.93,\"longitude\":-43.95},\"peso_kg\":0.5,\"prioridade\":2,\"farmacia_id\":1}"
-```
-
-```bash
-curl -X POST "http://localhost:8000/api/v1/telemetria/" \
-  -H "Authorization: Bearer <REST_INGEST_TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d "{\"drone_id\":\"DP-01\",\"latitude\":-19.93,\"longitude\":-43.95,\"altitude_m\":50.0,\"status\":\"em_voo\"}"
-```
-
-### Paginacao de pedidos
-
-`GET /api/v1/pedidos/` retorna metadados para consumo por dashboard:
-
-- `total_count`
-- `limit`
-- `offset`
-- `has_more`
-- `pedidos`
-
-### Mapa para dashboard
-
-Os endpoints de mapa foram orientados a frontend web e agora retornam JSON/GeoJSON em vez de HTML Folium gerado no servidor.
-
-Principais endpoints:
-
-- `GET /api/v1/mapa/deposito`
-- `GET /api/v1/mapa/pedidos`
-- `GET /api/v1/mapa/rotas`
-- `GET /api/v1/mapa/frota`
-- `GET /api/v1/mapa/snapshot`
-
----
-
-## WebSocket
-
-Canais disponiveis:
-
-- `ws://localhost:8000/ws/telemetria`
-- `ws://localhost:8000/ws/telemetria/{drone_id}`
-- `ws://localhost:8000/ws/alertas`
-- `ws://localhost:8000/ws/frota`
-
-Autenticacao:
-
-- query string `?token=<WS_TOKEN>`
-- header `X-WS-Token: <WS_TOKEN>`
-
-Se `WS_TOKEN` nao estiver configurado, o servidor aceita conexoes sem autenticacao apenas para uso local/desenvolvimento.
-
-Exemplo:
-
-```javascript
-const ws = new WebSocket("ws://localhost:8000/ws/telemetria/DP-01?token=SEU_WS_TOKEN");
-
-ws.onmessage = (event) => {
-  const payload = JSON.parse(event.data);
-  console.log(payload);
-};
-
-ws.onopen = () => {
-  ws.send("ping");
-};
-```
-
-O endpoint HTTP `GET /ws/info` pode ser protegido com `WS_INFO_REQUIRE_AUTH=true`.
-
----
-
-## Algoritmos de Roteamento
-
-O pipeline atual combina:
-
-1. `algorithms/clarke_wright.py` para construcao inicial das rotas.
-2. `constraints/verificador.py` para aplicar restricoes operacionais.
-3. `algorithms/algoritmo_genetico.py` para otimizar a ordem interna das rotas.
-4. `algorithms/two_opt.py` como operador de busca local.
-
-Observacoes importantes:
-
-- o GA atual otimiza uma rota por vez;
-- a matriz de distancias foi vetorizada para melhor desempenho;
-- a penalidade de prioridade considera tempo parcial ate cada entrega;
-- o replanejamento completo multi-rota ainda nao faz redistribuicao global de pedidos entre voos.
-
----
-
-## Seguranca
-
-Hardening relevante ja implementado:
-
-- autenticacao para escrita REST por token;
-- autenticacao de WebSocket por `WS_TOKEN`;
-- comparacao de token com `hmac.compare_digest`;
-- redacao de query params sensiveis nos logs de acesso;
-- ocultacao de detalhes internos de erro em producao;
-- rate limiting em memoria para endpoints caros;
-- limite de tamanho para `dados_json` em logs;
-- `pgAdmin` sem senha hardcoded no Compose;
-- consulta de status da frota sem SQL montado por interpolacao.
-
-Para primeira versao em producao, o recomendado e operar com:
-
-- um worker unico para manter consistencia do WebSocket em memoria;
-- acesso atras de rede interna, VPN ou proxy controlado;
-- tokens fortes no `.env`;
-- CORS restrito para o dominio do dashboard.
-
----
-
-## Banco de Dados
-
-O projeto usa PostgreSQL 16 com SQLAlchemy async.
-
-Entidades principais:
-
-- `farmacias`
-- `drones`
-- `pedidos`
-- `rotas`
-- `telemetria`
-- `historico_entregas`
-- `logs_sistema`
-- `rastreabilidade_pedidos`
-
-O codigo assume banco ja provisionado. O startup carrega o deposito ativo no banco e o usa como referencia operacional da aplicacao.
-
-Na tabela `farmacias`, o campo `cnpj` e obrigatorio, unico e deve conter exatamente 14 digitos numericos.
-
----
-
-## Testes
-
-Executar a suite principal:
-
-```bash
-pytest tests/test_suite_distancia.py tests/test_suite_algoritmos.py tests/test_suite_modelos.py tests/test_suite_api.py -v --tb=short
-```
-
-Executar tambem as suites adicionadas para contratos e seguranca:
-
-```bash
-pytest tests/test_api_contract_updates.py tests/test_security_hardening.py tests/test_rest_auth_and_frota_sql.py -v --tb=short
-```
-
-As suites usam mocks e configuracoes de teste, entao normalmente nao exigem conexao real com Azure nem autenticacao REST habilitada.
-
----
-
-## Variaveis de Ambiente
-
-### Banco
-
-- `AZURE_PG_HOST`
-- `AZURE_PG_USER`
-- `AZURE_PG_PASSWORD`
-- `AZURE_PG_DATABASE`
-- `AZURE_PG_PORT`
-- `AZURE_PG_SSL`
-
-### API e CORS
-
-- `API_PORT`
-- `CORS_MODE`
-- `EXPOSE_INTERNAL_ERROR_DETAIL`
-
-### REST Auth
-
-- `REST_AUTH_ENABLED`
-- `REST_WRITE_TOKEN`
-- `REST_ADMIN_TOKEN`
-- `REST_INGEST_TOKEN`
-
-### WebSocket
-
-- `WS_TOKEN`
-- `WS_INFO_REQUIRE_AUTH`
-
-### Rate limit e logs
-
-- `RATE_LIMIT_ENABLED`
-- `RATE_LIMIT_ROTAS_CALCULAR_PER_MINUTE`
-- `RATE_LIMIT_LOGS_POST_PER_MINUTE`
-- `LOG_DADOS_JSON_MAX_BYTES`
-- `ACCESS_LOG_INCLUDE_QUERY_STRING`
-
-### Integracoes
-
-- `OPENWEATHER_API_KEY`
-- `MAVLINK_PORTA`
-- `MAVLINK_BAUD`
-
-### Ferramentas
-
-- `PGADMIN_DEFAULT_EMAIL`
-- `PGADMIN_DEFAULT_PASSWORD`
-- `PGADMIN_PORT`
-
----
-
-## Licenca
-
-Projeto academico para uso interno e evolucao controlada.
+Projeto acadêmico para uso interno e evolução controlada.

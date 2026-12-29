@@ -9,7 +9,6 @@
 # Uso:
 #   git submodule update --init         # baixa o frontend (uma vez, após clonar)
 #   docker compose up -d --build        # sobe db + api + frontend
-#   docker compose exec db psql -U dronepharm -d dronepharm -f /seed.sql
 #   docker compose --profile tools up -d    # inclui o pgAdmin
 #   docker compose down                 # para (os dados ficam no volume)
 #
@@ -32,7 +31,6 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"   # 5433: não conflita com Postgres do Windows
     volumes:
       - db-data:/var/lib/postgresql/data
-      - ./docker/db/seed.sql:/seed.sql:ro
     networks:
       - dronepharm-net
     healthcheck:
@@ -79,6 +77,23 @@ services:
       retries: 5
       start_period: 40s
 
+  # ── Carga inicial — roda uma vez a cada subida e termina ─────────────────────
+  seed:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: dronepharm-seed
+    depends_on:
+      api:
+        condition: service_healthy    # é a API que cria as tabelas
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:-dronepharm}
+    entrypoint: ["psql", "-h", "db", "-U", "dronepharm", "-d", "dronepharm", "-f", "/seed.sql"]
+    tmpfs:
+      - /var/lib/postgresql/data      # evita criar um volume anônimo a cada subida
+    volumes:
+      - ./docker/db/seed.sql:/seed.sql:ro
+    networks:
+      - dronepharm-net
+
   # ── Frontend (submódulo ./frontend) ──────────────────────────────────────────
   frontend:
     build:
@@ -90,6 +105,8 @@ services:
     depends_on:
       api:
         condition: service_healthy
+      seed:
+        condition: service_completed_successfully
     environment:
       REST_ADMIN_TOKEN: ${REST_ADMIN_TOKEN:-}
       NGINX_ENVSUBST_FILTER: "^REST_ADMIN_TOKEN$$"

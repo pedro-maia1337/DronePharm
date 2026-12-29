@@ -170,7 +170,6 @@ Requisitos: Git e Docker Desktop em execução.
 git submodule update --init              # baixa o frontend em ./frontend
 cp .env.example .env                     # apenas se ainda não existir; troque os tokens
 docker compose up -d --build             # banco, API e frontend
-docker compose exec db psql -U dronepharm -d dronepharm -f /seed.sql   # depósito e drone de exemplo
 ```
 
 | Serviço | Endereço |
@@ -179,6 +178,8 @@ docker compose exec db psql -U dronepharm -d dronepharm -f /seed.sql   # depósi
 | API (Swagger) | http://localhost:8000/docs |
 | PostgreSQL | `localhost:5433`, banco e usuário `dronepharm`, senha `dronepharm` (ou `POSTGRES_PASSWORD`) |
 | pgAdmin (opcional) | http://localhost:5050, com `docker compose --profile tools up -d` |
+
+Na subida, o serviço `seed` carrega farmácias, drones, pedidos e a rota do experimento. As fontes e os campos estimados estão descritos em `docker/db/seed.sql`.
 
 `docker compose down` para os serviços e preserva os dados; `docker compose down -v` **apaga o banco**.
 

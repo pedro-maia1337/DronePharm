@@ -25,7 +25,9 @@ from bd.repositories.farmacia_repo import FarmaciaRepository
 from bd.repositories.pedido_repo import PedidoRepository
 from bd.repositories.rota_repo import RotaRepository
 from bd.repositories.drone_repo import DroneRepository
+from config.settings import DRONE_BATERIA_MINIMA
 from domain.pedido_estado import STATUS_ATIVOS_MAPA
+from server.utils.datetime_utils import iso_utc
 
 router = APIRouter()
 
@@ -36,7 +38,6 @@ _COR_STATUS     = {
     "calculado":  "#2196F3",
     "despachado": "#7B1FA2",
     "em_voo":     "#0277BD",
-    "em_rota":    "#2196F3",  # legado pré–Fase A (se ainda existir em cache)
     "entregue":   "#4CAF50",
     "cancelado":  "#9E9E9E",
     "falha":      "#B71C1C",
@@ -46,7 +47,7 @@ _CORES_ROTAS = [
     "#2196F3", "#4CAF50", "#FF9800", "#9C27B0", "#F44336",
     "#00BCD4", "#FF5722", "#8BC34A", "#E91E63", "#607D8B",
 ]
-_STATUS_ROTAS_ATIVAS = {"calculada", "em_execucao"}
+_STATUS_ROTAS_ATIVAS = ("em_execucao", "calculada")
 _STATUS_DRONES_ATIVOS = {"em_voo", "retornando", "carregando", "emergencia"}
 
 
@@ -65,6 +66,58 @@ def _linestring(coords: List[List[float]]) -> dict:
 
 def _collection(features: List[dict]) -> dict:
     return {"type": "FeatureCollection", "features": features}
+
+
+def _linha_da_rota(rota, cor: str) -> List[dict]:
+    """Trajetória da rota como LineString; vazia se ela não tiver ao menos dois pontos."""
+    coords = [
+        [wp.get("longitude", 0.0), wp.get("latitude", 0.0)]
+        for wp in (rota.waypoints_json or [])
+    ]
+    if len(coords) < 2:
+        return []
+    return [_feature(
+        geometry=_linestring(coords),
+        properties={
+            "id":           rota.id,
+            "tipo":         "rota_linha",
+            "drone_id":     rota.drone_id,
+            "status":       rota.status,
+            "distancia_km": rota.distancia_km,
+            "tempo_min":    rota.tempo_min,
+            "energia_wh":   rota.energia_wh,
+            "carga_kg":     rota.carga_kg,
+            "custo":        rota.custo,
+            "viavel":       rota.viavel,
+            "geracoes_ga":  rota.geracoes_ga,
+            "pedido_ids":   rota.pedido_ids or [],
+            "cor":          cor,
+            "peso_linha":   3.5,
+            "opacidade":    0.85,
+            "criada_em":    iso_utc(rota.criada_em),
+        },
+    )]
+
+
+def _waypoints_da_rota(rota, cor: str) -> List[dict]:
+    """Cada parada da rota como Point; a primeira e a última são o depósito."""
+    waypoints = rota.waypoints_json or []
+    return [
+        _feature(
+            geometry=_point(wp.get("longitude", 0.0), wp.get("latitude", 0.0)),
+            properties={
+                "id":          f"rota_{rota.id}_wp_{seq}",
+                "tipo":        "waypoint",
+                "rota_id":     rota.id,
+                "seq":         seq,
+                "label":       wp.get("label", f"Waypoint {seq}"),
+                "eh_deposito": seq in (0, len(waypoints) - 1),
+                "altitude":    wp.get("altitude", 50.0),
+                "cor":         cor,
+            },
+        )
+        for seq, wp in enumerate(waypoints)
+    ]
 
 
 # =============================================================================
@@ -134,7 +187,7 @@ async def geojson_pedidos(
                 "descricao":   p.descricao or "",
                 "farmacia_id": p.farmacia_id,
                 "rota_id":     p.rota_id,
-                "janela_fim":  p.janela_fim.isoformat() if p.janela_fim else None,
+                "janela_fim":  iso_utc(p.janela_fim),
                 "cor":         _COR_PRIORIDADE.get(p.prioridade, "#888"),
                 "cor_status":  _COR_STATUS.get(p.status, "#888"),
             },
@@ -163,61 +216,12 @@ async def geojson_rotas(
     db: AsyncSession = Depends(get_db),
 ):
     repo  = RotaRepository(db)
-    rotas = await repo.listar_recentes(limite=limite, drone_id=drone_id)
-
-    if status:
-        rotas = [r for r in rotas if r.status == status]
+    rotas = await repo.listar_recentes(limite=limite, drone_id=drone_id, status=status)
 
     features = []
     for idx, rota in enumerate(rotas):
-        cor      = _CORES_ROTAS[idx % len(_CORES_ROTAS)]
-        waypoints = rota.waypoints_json or []
-
-        # LineString da rota completa
-        coords_linha = [
-            [wp.get("longitude", 0.0), wp.get("latitude", 0.0)]
-            for wp in waypoints
-        ]
-        if len(coords_linha) >= 2:
-            features.append(_feature(
-                geometry=_linestring(coords_linha),
-                properties={
-                    "id":           rota.id,
-                    "tipo":         "rota_linha",
-                    "drone_id":     rota.drone_id,
-                    "status":       rota.status,
-                    "distancia_km": rota.distancia_km,
-                    "tempo_min":    rota.tempo_min,
-                    "carga_kg":     rota.carga_kg,
-                    "viavel":       rota.viavel,
-                    "geracoes_ga":  rota.geracoes_ga,
-                    "pedido_ids":   rota.pedido_ids or [],
-                    "cor":          cor,
-                    "peso_linha":   3.5,
-                    "opacidade":    0.85,
-                    "criada_em":    rota.criada_em.isoformat() if rota.criada_em else None,
-                },
-            ))
-
-        # Waypoints individuais como Points
-        for seq_idx, wp in enumerate(waypoints):
-            lat = wp.get("latitude", 0.0)
-            lon = wp.get("longitude", 0.0)
-            label = wp.get("label", f"Waypoint {seq_idx}")
-            features.append(_feature(
-                geometry=_point(lon, lat),
-                properties={
-                    "id":       f"rota_{rota.id}_wp_{seq_idx}",
-                    "tipo":     "waypoint",
-                    "rota_id":  rota.id,
-                    "seq":      seq_idx,
-                    "label":    label,
-                    "eh_deposito": seq_idx == 0 or seq_idx == len(waypoints) - 1,
-                    "altitude": wp.get("altitude", 50.0),
-                    "cor":      cor,
-                },
-            ))
-
+        cor = _CORES_ROTAS[idx % len(_CORES_ROTAS)]
+        features += _linha_da_rota(rota, cor) + _waypoints_da_rota(rota, cor)
     return _collection(features)
 
 
@@ -231,50 +235,8 @@ async def geojson_rota(rota_id: int, db: AsyncSession = Depends(get_db)):
     if not rota:
         raise HTTPException(status_code=404, detail=f"Rota {rota_id} não encontrada.")
 
-    cor       = _CORES_ROTAS[rota_id % len(_CORES_ROTAS)]
-    waypoints = rota.waypoints_json or []
-    features  = []
-
-    coords_linha = [
-        [wp.get("longitude", 0.0), wp.get("latitude", 0.0)]
-        for wp in waypoints
-    ]
-    if len(coords_linha) >= 2:
-        features.append(_feature(
-            geometry=_linestring(coords_linha),
-            properties={
-                "id":           rota.id,
-                "tipo":         "rota_linha",
-                "drone_id":     rota.drone_id,
-                "status":       rota.status,
-                "distancia_km": rota.distancia_km,
-                "tempo_min":    rota.tempo_min,
-                "energia_wh":   rota.energia_wh,
-                "carga_kg":     rota.carga_kg,
-                "custo":        rota.custo,
-                "viavel":       rota.viavel,
-                "geracoes_ga":  rota.geracoes_ga,
-                "pedido_ids":   rota.pedido_ids or [],
-                "cor":          cor,
-            },
-        ))
-
-    for seq_idx, wp in enumerate(waypoints):
-        features.append(_feature(
-            geometry=_point(wp.get("longitude", 0.0), wp.get("latitude", 0.0)),
-            properties={
-                "id":          f"rota_{rota.id}_wp_{seq_idx}",
-                "tipo":        "waypoint",
-                "rota_id":     rota.id,
-                "seq":         seq_idx,
-                "label":       wp.get("label", f"WP {seq_idx}"),
-                "eh_deposito": seq_idx == 0 or seq_idx == len(waypoints) - 1,
-                "altitude":    wp.get("altitude", 50.0),
-                "cor":         cor,
-            },
-        ))
-
-    return _collection(features)
+    cor = _CORES_ROTAS[rota_id % len(_CORES_ROTAS)]
+    return _collection(_linha_da_rota(rota, cor) + _waypoints_da_rota(rota, cor))
 
 
 # =============================================================================
@@ -317,7 +279,7 @@ async def geojson_frota(db: AsyncSession = Depends(get_db)):
                 "status":             drone.status,
                 "bateria_pct":        round(drone.bateria_pct * 100, 1),
                 "missoes_realizadas": drone.missoes_realizadas,
-                "alerta_bateria":     drone.bateria_pct <= 0.20,
+                "alerta_bateria":     drone.bateria_pct <= DRONE_BATERIA_MINIMA,
                 "cor":                cor_status,
                 "icone":              "drone",
             },
@@ -350,9 +312,7 @@ async def geojson_snapshot(db: AsyncSession = Depends(get_db)):
 
     deposito     = await farmacia_repo.buscar_deposito_principal()
     pedidos      = await pedido_repo.listar(statuses=STATUS_ATIVOS_MAPA, limite=800)
-    rotas_exec   = await rota_repo.listar_por_status("em_execucao")
-    rotas_calc   = await rota_repo.listar_por_status("calculada")
-    rotas        = list(rotas_exec) + list(rotas_calc)
+    rotas        = await rota_repo.listar_por_status(*_STATUS_ROTAS_ATIVAS)
     drones       = await drone_repo.listar()
 
     features: List[dict] = []
@@ -380,29 +340,11 @@ async def geojson_snapshot(db: AsyncSession = Depends(get_db)):
         ))
 
     # Rotas — linhas
-    vistas = set()
     for idx, rota in enumerate(rotas):
-        if rota.id in vistas:
-            continue
-        if rota.status not in _STATUS_ROTAS_ATIVAS:
-            continue
-        vistas.add(rota.id)
-
-        cor       = _CORES_ROTAS[idx % len(_CORES_ROTAS)]
-        waypoints = rota.waypoints_json or []
-        coords    = [[wp.get("longitude", 0.0), wp.get("latitude", 0.0)] for wp in waypoints]
-        if len(coords) >= 2:
-            features.append(_feature(
-                geometry=_linestring(coords),
-                properties={
-                    "id": rota.id, "tipo": "rota_linha",
-                    "drone_id": rota.drone_id, "status": rota.status,
-                    "distancia_km": rota.distancia_km, "cor": cor,
-                },
-            ))
+        features += _linha_da_rota(rota, _CORES_ROTAS[idx % len(_CORES_ROTAS)])
 
     # Frota
-    drone_ids_ativos = {rota.drone_id for rota in rotas if rota.status in _STATUS_ROTAS_ATIVAS}
+    drone_ids_ativos = {rota.drone_id for rota in rotas}
     for drone in drones:
         if drone.id not in drone_ids_ativos and drone.status not in _STATUS_DRONES_ATIVOS:
             continue

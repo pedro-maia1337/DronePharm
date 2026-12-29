@@ -111,17 +111,16 @@ def client():
         yield mock_session
 
     app.dependency_overrides[get_db] = _fake_db
-    app.state.force_rest_auth_for_tests = False
 
     _sync_telem = AsyncMock(
-        return_value={"pedido_ids": [], "eta_seg": None, "eventos": []}
+        return_value={"pedido_id": None, "pedido_ids": [], "eta_seg": None, "status_missao": None}
     )
     with patch("bd.database.engine", _make_engine_mock()), \
          patch("bd.database.AsyncSessionLocal", _make_session_factory_mock()), \
          patch("bd.database.init_db", AsyncMock()), \
          patch("bd.database.close_db", AsyncMock()), \
          patch("bd.database.check_db_connection", AsyncMock(return_value=True)), \
-         patch("server.routers.telemetria.sincronizar_pedidos_apos_telemetria", _sync_telem, create=True):
+         patch("server.services.telemetria_runtime.sincronizar_pedidos_apos_telemetria", _sync_telem):
         with TestClient(app) as c:
             yield c
 
@@ -130,7 +129,6 @@ def client():
 
 class TestRestAuthAndFrotaSql:
     def test_post_pedido_exige_token_quando_auth_ativada(self, client):
-        client.app.state.force_rest_auth_for_tests = True
         client.app.state.rest_auth_enabled = True
 
         with patch("server.security.rest_auth.REST_WRITE_TOKEN", "write-token"):
@@ -147,7 +145,6 @@ class TestRestAuthAndFrotaSql:
         assert response.status_code == 401
 
     def test_post_pedido_aceita_token_de_escrita(self, client):
-        client.app.state.force_rest_auth_for_tests = True
         client.app.state.rest_auth_enabled = True
 
         with patch("server.security.rest_auth.REST_WRITE_TOKEN", "write-token"), \
@@ -170,7 +167,6 @@ class TestRestAuthAndFrotaSql:
         assert response.status_code == 201
 
     def test_entregar_pedido_exige_token_admin(self, client):
-        client.app.state.force_rest_auth_for_tests = True
         client.app.state.rest_auth_enabled = True
 
         with patch("server.security.rest_auth.REST_WRITE_TOKEN", "write-token"), \
@@ -186,7 +182,6 @@ class TestRestAuthAndFrotaSql:
         assert response.status_code == 401
 
     def test_post_telemetria_aceita_token_de_ingestao(self, client):
-        client.app.state.force_rest_auth_for_tests = True
         client.app.state.rest_auth_enabled = True
 
         registro = SimpleNamespace(
@@ -199,17 +194,18 @@ class TestRestAuthAndFrotaSql:
             bateria_pct=0.75,
             vento_ms=3.0,
             direcao_vento=180.0,
+            direcao=90.0,
             status="em_voo",
             criado_em=datetime(2025, 6, 1, 12, 0),
         )
 
         with patch("server.security.rest_auth.REST_INGEST_TOKEN", "ingest-token"), \
-             patch("server.routers.telemetria.DroneRepository") as drone_repo_cls, \
-             patch("server.routers.telemetria.TelemetriaRepository") as telem_repo_cls, \
-             patch("server.routers.telemetria.manager") as manager_mock:
+             patch("server.services.telemetria_runtime.DroneRepository") as drone_repo_cls, \
+             patch("server.services.telemetria_runtime.TelemetriaRepository") as telem_repo_cls, \
+             patch("server.services.telemetria_runtime.manager") as manager_mock:
             drone_repo_cls.return_value.buscar_por_id = AsyncMock(return_value=_drone())
-            drone_repo_cls.return_value.atualizar_posicao_e_bateria = AsyncMock()
-            drone_repo_cls.return_value.buscar_disponiveis = AsyncMock(return_value=[_drone()])
+            drone_repo_cls.return_value.atualizar = AsyncMock()
+            drone_repo_cls.return_value.listar = AsyncMock(return_value=[_drone()])
             telem_repo_cls.return_value.criar = AsyncMock(return_value=registro)
             manager_mock.broadcast_telemetria = AsyncMock()
             manager_mock.broadcast_alerta = AsyncMock()
@@ -232,34 +228,3 @@ class TestRestAuthAndFrotaSql:
             )
 
         assert response.status_code == 201
-
-    def test_status_frota_usa_consulta_segura_com_ids_especiais(self, client):
-        row = {
-            "drone_id": "DP'01",
-            "latitude": -19.93,
-            "longitude": -43.95,
-            "criado_em": datetime(2025, 6, 1, 12, 0),
-        }
-        result = MagicMock()
-        result.mappings.return_value.all.return_value = [row]
-
-        with patch("server.routers.frota.DroneRepository") as drone_repo_cls:
-            drone_repo_cls.return_value.listar = AsyncMock(return_value=[_drone(id="DP'01")])
-            client.app.dependency_overrides.clear()
-
-            from bd.database import get_db
-
-            mock_session = AsyncMock()
-            mock_session.commit = AsyncMock()
-            mock_session.rollback = AsyncMock()
-            mock_session.close = AsyncMock()
-            mock_session.execute = AsyncMock(return_value=result)
-
-            async def _fake_db():
-                yield mock_session
-
-            client.app.dependency_overrides[get_db] = _fake_db
-            response = client.get("/api/v1/frota/status")
-            client.app.dependency_overrides.pop(get_db, None)
-
-        assert response.status_code == 200

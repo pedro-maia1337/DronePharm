@@ -7,7 +7,7 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import pytest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from models.pedido import Coordenada, Pedido
 from models.drone import Drone, StatusDrone, Telemetria
@@ -121,7 +121,7 @@ class TestPedido:
     def test_tempo_restante_futuro(self):
         p = Pedido(
             id=1, coordenada=Coordenada(-19.93, -43.95), peso_kg=0.5,
-            janela_fim=datetime.now() + timedelta(hours=2)
+            janela_fim=datetime.now(timezone.utc) + timedelta(hours=2)
         )
         assert p.tempo_restante_s > 0
 
@@ -295,8 +295,7 @@ class TestTelemetria:
         assert tel_bad.vento_aceitavel is False
 
     def test_timestamp_padrao_e_recente(self):
-        from datetime import timezone
         tel = Telemetria(Coordenada(-19.93, -43.95), 50, 10, 0.8, 3.0, 0)
-        agora = datetime.now()
+        agora = datetime.now(timezone.utc)
         delta = abs((agora - tel.timestamp).total_seconds())
         assert delta < 5.0  # Criado há menos de 5 segundos

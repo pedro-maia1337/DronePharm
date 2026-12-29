@@ -12,3 +12,5 @@ env/
 # IDEs
 .vscode/
 .idea/
+# Mapas gerados pelo main.py
+output/

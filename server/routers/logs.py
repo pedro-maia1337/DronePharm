@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/routers/logs.py
+# server/routers/logs.py
 # Sistema de log e rastreabilidade — /api/v1/logs
 #
 # GET  /api/v1/logs/                     → logs filtráveis
@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Query, Depends
 import json
 
 from pydantic import BaseModel, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bd.database import get_db
@@ -20,6 +21,7 @@ from bd.repositories.log_repo import LogRepository, RastreabilidadeRepository
 from bd.repositories.pedido_repo import PedidoRepository
 from config.settings import LOG_DADOS_JSON_MAX_BYTES
 from server.security.rest_auth import require_rest_ingest
+from server.utils.datetime_utils import iso_utc
 
 router = APIRouter()
 
@@ -91,7 +93,7 @@ async def listar_logs(
                 "pedido_id": l.pedido_id,
                 "rota_id":   l.rota_id,
                 "dados":     l.dados_json,
-                "criado_em": l.criado_em.isoformat(),
+                "criado_em": iso_utc(l.criado_em),
             }
             for l in logs
         ],
@@ -109,18 +111,22 @@ async def registrar_log(
     db: AsyncSession = Depends(get_db),
     _auth=Depends(require_rest_ingest),
 ):
-    repo = LogRepository(db)
-    log  = await repo.registrar(
-        nivel=body.nivel.upper(),
-        categoria=body.categoria.upper(),
-        mensagem=body.mensagem,
-        drone_id=body.drone_id,
-        pedido_id=body.pedido_id,
-        rota_id=body.rota_id,
-        dados_json=body.dados_json,
-    )
-    await db.commit()
-    return {"id": log.id, "criado_em": log.criado_em.isoformat()}
+    try:
+        log = await LogRepository(db).registrar(
+            nivel=body.nivel.upper(),
+            categoria=body.categoria.upper(),
+            mensagem=body.mensagem,
+            drone_id=body.drone_id,
+            pedido_id=body.pedido_id,
+            rota_id=body.rota_id,
+            dados_json=body.dados_json,
+        )
+        await db.commit()
+    except IntegrityError as exc:
+        raise HTTPException(
+            status_code=422, detail="O log referencia um drone, pedido ou rota inexistente."
+        ) from exc
+    return {"id": log.id, "criado_em": iso_utc(log.criado_em)}
 
 
 @router.get(
@@ -144,8 +150,8 @@ async def trilha_pedido(pedido_id: int, db: AsyncSession = Depends(get_db)):
     return {
         "pedido_id":   pedido_id,
         "status_atual": pedido.status,
-        "criado_em":   pedido.criado_em.isoformat(),
-        "entregue_em": pedido.entregue_em.isoformat() if pedido.entregue_em else None,
+        "criado_em":   iso_utc(pedido.criado_em),
+        "entregue_em": iso_utc(pedido.entregue_em),
         "trilha": [
             {
                 "status_de":   t.status_de,
@@ -155,7 +161,7 @@ async def trilha_pedido(pedido_id: int, db: AsyncSession = Depends(get_db)):
                 "latitude":    t.latitude,
                 "longitude":   t.longitude,
                 "observacao":  t.observacao,
-                "em":          t.criado_em.isoformat(),
+                "em":          iso_utc(t.criado_em),
             }
             for t in trilha
         ],
@@ -189,5 +195,5 @@ async def posicao_entrega(pedido_id: int, db: AsyncSession = Depends(get_db)):
         "drone_id":  entrega.drone_id,
         "latitude":  entrega.latitude,
         "longitude": entrega.longitude,
-        "entregue_em": entrega.criado_em.isoformat(),
+        "entregue_em": iso_utc(entrega.criado_em),
     }

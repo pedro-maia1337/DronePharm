@@ -17,7 +17,9 @@ from dataclasses import dataclass
 
 import requests
 
-from config.settings import CLIMA_API_KEY, CLIMA_API_URL, CLIMA_CACHE_TTL_S
+from config.settings import (
+    CLIMA_API_KEY, CLIMA_API_URL, CLIMA_CACHE_TTL_S, VENTO_MAX_OPERACIONAL_MS,
+)
 
 log = logging.getLogger(__name__)
 
@@ -43,10 +45,9 @@ class DadosClima:
     @property
     def operacional(self) -> bool:
         """True se as condições permitem voo seguro."""
-        from config.settings import VENTO_MAX_OPERACIONAL_MS
         return (
-            self.vento_ms    < VENTO_MAX_OPERACIONAL_MS and
-            self.rajada_ms   < VENTO_MAX_OPERACIONAL_MS * 1.3 and
+            self.vento_ms    <= VENTO_MAX_OPERACIONAL_MS and
+            self.rajada_ms   <= VENTO_MAX_OPERACIONAL_MS * 1.3 and
             self.visibilidade_m >= 500
         )
 
@@ -151,22 +152,6 @@ class ClienteClima:
             log.error(f"OpenWeatherMap: erro inesperado — {e}")
 
         return None
-
-    # ------------------------------------------------------------------
-    def consultar_deposito(self) -> Optional[DadosClima]:
-        """Atalho para consultar clima no depósito central."""
-        from config.settings import DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE
-        return self.consultar(DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE)
-
-    def vento_ms(self, lat: float, lon: float) -> float:
-        """Retorna apenas a velocidade do vento (m/s). Retorna 0.0 se falhar."""
-        dados = self.consultar(lat, lon)
-        return dados.vento_ms if dados else 0.0
-
-    def operacional(self, lat: float, lon: float) -> bool:
-        """Retorna True se as condições permitem voo. Conservador: True se API falhar."""
-        dados = self.consultar(lat, lon)
-        return dados.operacional if dados else True
 
     # ------------------------------------------------------------------
     @staticmethod

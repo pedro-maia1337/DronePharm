@@ -14,8 +14,9 @@ from config.settings import (
     DRONE_VELOCIDADE_MS,     DRONE_TEMPO_POUSO_S,
     DRONE_ALTITUDE_VOO_M,    DRONE_BATERIA_MINIMA,
     DRONE_CONSUMO_BASE_WH_KM, DRONE_MARGEM_CARGA,
-    VENTO_FATOR_POR_MS,
+    VENTO_FATOR_POR_MS,      VENTO_MAX_OPERACIONAL_MS,
 )
+from server.utils.datetime_utils import utc_now
 
 
 class StatusDrone(Enum):
@@ -36,7 +37,7 @@ class Telemetria:
     bateria_pct:     float          # 0.0 a 1.0
     vento_ms:        float
     direcao_vento:   float          # graus (0–360)
-    timestamp:       datetime = field(default_factory=datetime.now)
+    timestamp:       datetime = field(default_factory=utc_now)
 
     @property
     def bateria_critica(self) -> bool:
@@ -44,7 +45,6 @@ class Telemetria:
 
     @property
     def vento_aceitavel(self) -> bool:
-        from config.settings import VENTO_MAX_OPERACIONAL_MS
         return self.vento_ms <= VENTO_MAX_OPERACIONAL_MS
 
 
@@ -76,6 +76,8 @@ class Drone:
     def __post_init__(self):
         if not (0.0 <= self.bateria_pct <= 1.0):
             raise ValueError("Bateria deve estar entre 0.0 e 1.0")
+        if self.capacidade_max_kg <= 0 or self.autonomia_max_km <= 0 or self.velocidade_ms <= 0:
+            raise ValueError("Capacidade, autonomia e velocidade do drone devem ser positivas")
 
     # ------------------------------------------------------------------
     @property
@@ -103,19 +105,26 @@ class Drone:
         return self.status not in (StatusDrone.MANUTENCAO, StatusDrone.EMERGENCIA)
 
     # ------------------------------------------------------------------
-    def consumo_energia_wh(self, distancia_km: float, vento_ms: float = 0.0) -> float:
-        """
-        Estima consumo de energia para uma distância considerando
-        peso carregado e velocidade do vento.
-        """
-        fator_carga  = 1.0 + (self.carga_atual_kg / self.capacidade_max_kg) * 0.30
-        fator_vento  = 1.0 + max(0.0, vento_ms - 5.0) * VENTO_FATOR_POR_MS
+    @staticmethod
+    def fator_vento(vento_ms: float) -> float:
+        """Acréscimo de consumo por vento acima de 5 m/s (1.0 = sem efeito)."""
+        return 1.0 + max(0.0, vento_ms - 5.0) * VENTO_FATOR_POR_MS
+
+    def consumo_energia_wh(
+        self,
+        distancia_km: float,
+        vento_ms: float = 0.0,
+        carga_kg: Optional[float] = None,
+    ) -> float:
+        """Consumo (Wh) para uma distância; `carga_kg` omitida usa a carga atual."""
+        carga       = self.carga_atual_kg if carga_kg is None else carga_kg
+        fator_carga = 1.0 + (carga / self.capacidade_max_kg) * 0.30
+        fator_vento = self.fator_vento(vento_ms)
         return distancia_km * self.consumo_base_wh_km * fator_carga * fator_vento
 
     def autonomia_com_vento_km(self, vento_ms: float = 0.0) -> float:
         """Autonomia ajustada para condições de vento."""
-        fator_vento = 1.0 + max(0.0, vento_ms - 5.0) * VENTO_FATOR_POR_MS
-        return self.autonomia_atual_km / fator_vento
+        return self.autonomia_atual_km / self.fator_vento(vento_ms)
 
     # ------------------------------------------------------------------
     def carregar(self, peso_kg: float):

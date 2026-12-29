@@ -1,489 +1,357 @@
+# =============================================================================
+# server/services/simulacao_voo.py
+# Voo simulado das rotas despachadas, em tarefas asyncio
+#
+# A trajetória vem de simulation/plano_voo.py; aqui ficam o relógio, o banco e a
+# telemetria. Cada quadro usa sua própria transação, de modo que o banco sempre
+# reflete o progresso e uma missão interrompida pode ser retomada.
+# =============================================================================
 from __future__ import annotations
 
 import asyncio
 import logging
-import math
-import re
 from datetime import timedelta
 from time import monotonic
-from typing import Dict, List, Tuple
+from typing import Any, Callable, Coroutine, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from algorithms.distancia import haversine
 from bd.database import AsyncSessionLocal
 from bd.repositories.drone_repo import DroneRepository
-from bd.repositories.historico_repo import HistoricoRepository
+from bd.repositories.farmacia_repo import FarmaciaRepository
 from bd.repositories.pedido_repo import PedidoRepository
 from bd.repositories.rota_repo import RotaRepository
-from config.settings import SIMULACAO_VOO_HABILITADA
-from domain.pedido_estado import OperacaoTransicaoPedido
-from domain.pedido_estado import StatusPedido
-from server.utils.datetime_utils import ensure_datetime_utc, utc_now
-from models.pedido import Coordenada
+from config.settings import (
+    DRONE_ALTITUDE_VOO_M, DRONE_TEMPO_POUSO_S,
+    SIMULACAO_INTERVALO_S, SIMULACAO_TEMPO_MULTIPLICADOR, SIMULACAO_VOO_HABILITADA,
+)
+from domain.pedido_estado import STATUS_TERMINAIS, OperacaoTransicaoPedido, StatusPedido
+from server.services.missao import concluir_rota, registrar_entrega
 from server.services.telemetria_runtime import processar_telemetria
+from server.utils.datetime_utils import utc_now
+from simulation.plano_voo import EstadoVoo, PlanoVoo, PontoVoo
 
 log = logging.getLogger(__name__)
 
-_tarefas_por_rota: Dict[int, asyncio.Task[None]] = {}
-SIMULACAO_VELOCIDADE_MIN_MS = 100.0 / 3.6
-SIMULACAO_TELEMETRIA_INTERVALO_S = 2.0
+# "rota:<id>" ou "retorno:<drone>" → tarefa em andamento
+_tarefas: Dict[str, asyncio.Task] = {}
 
 
-def _safe_float(value: object, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+# =============================================================================
+# CÁLCULOS PUROS
+# =============================================================================
+
+def velocidade_para_simular(escolhida: Optional[float] = None) -> Optional[float]:
+    """Velocidade a gravar na rota despachada; None quando não há simulação."""
+    if not SIMULACAO_VOO_HABILITADA:
+        return None
+    return escolhida or SIMULACAO_TEMPO_MULTIPLICADOR
 
 
-def _normalizar_waypoints(waypoints: List[dict]) -> List[dict]:
-    pontos: List[dict] = []
-    for index, waypoint in enumerate(waypoints):
-        pontos.append(
-            {
-                "seq": int(waypoint.get("seq", index)),
-                "latitude": _safe_float(waypoint.get("latitude")),
-                "longitude": _safe_float(waypoint.get("longitude")),
-                "altitude": _safe_float(waypoint.get("altitude"), 50.0),
-                "label": str(waypoint.get("label", f"wp-{index}")),
-            }
+def plano_da_rota(rota: Any, drone: Any) -> PlanoVoo:
+    """Plano de voo da rota na velocidade de cruzeiro do drone."""
+    pontos = [
+        PontoVoo(
+            float(wp["latitude"]),
+            float(wp["longitude"]),
+            float(wp.get("altitude") or DRONE_ALTITUDE_VOO_M),
         )
-    return pontos
+        for wp in (rota.waypoints_json or [])
+    ]
+    plano = PlanoVoo(pontos, drone.velocidade_ms, DRONE_TEMPO_POUSO_S)
+    if plano.num_entregas != len(rota.pedido_ids or []):
+        raise ValueError(
+            f"Rota {rota.id}: {plano.num_entregas} paradas para "
+            f"{len(rota.pedido_ids or [])} pedidos."
+        )
+    return plano
 
 
-def _distancia_segmento_m(origem: dict, destino: dict) -> float:
-    return haversine(
-        Coordenada(origem["latitude"], origem["longitude"]),
-        Coordenada(destino["latitude"], destino["longitude"]),
-    ) * 1000.0
-
-
-def _distancia_total_rota_m(waypoints: List[dict]) -> float:
-    return sum(
-        _distancia_segmento_m(waypoints[indice], waypoints[indice + 1])
-        for indice in range(max(0, len(waypoints) - 1))
-    )
-
-
-def _eta_segundos(distancia_restante_m: float, velocidade_ms: float, status: str) -> int:
-    if status == "concluido":
-        return 0
-    if status in {"pausado", "erro"} or velocidade_ms <= 0:
-        return 0
-    return max(0, int(round(max(0.0, distancia_restante_m) / velocidade_ms)))
-
-
-def _payload_simulacao(
-    *,
-    drone_id: str,
-    status_simulacao: str,
-    latitude: float,
-    longitude: float,
-    altitude: float,
-    velocidade_ms: float,
-    distancia_percorrida_m: float,
-    distancia_total_m: float,
-    tempo_decorrido_s: float,
+def payload_simulacao(
+    drone_id: str, plano: PlanoVoo, estado: EstadoVoo, tempo_s: float, velocidade: float
 ) -> dict:
-    distancia_percorrida_m = min(max(0.0, distancia_percorrida_m), max(0.0, distancia_total_m))
-    distancia_restante_m = max(0.0, distancia_total_m - distancia_percorrida_m)
-    progresso_percentual = 100.0 if distancia_total_m <= 0 else min(
-        100.0,
-        max(0.0, (distancia_percorrida_m / distancia_total_m) * 100.0),
-    )
-    eta = _eta_segundos(distancia_restante_m, velocidade_ms, status_simulacao)
+    """
+    Progresso da missão no formato consumido pelo painel de monitoramento.
+
+    Os tempos são de relógio real: com a simulação acelerada, é quanto o usuário
+    de fato vai esperar.
+    """
+    restante_s = int(round(max(0.0, plano.duracao_s - tempo_s) / velocidade))
+    total_m = plano.distancia_total_m
     agora = utc_now()
     return {
         "timestamp_servidor": agora.isoformat(),
-        "status_simulacao": status_simulacao,
+        "status_simulacao": "concluido" if estado.concluido else "executando",
         "drone_id": drone_id,
-        "latitude": latitude,
-        "longitude": longitude,
-        "altitude": altitude,
-        "velocidade_m_s": velocidade_ms if status_simulacao == "executando" else 0.0,
-        "distancia_percorrida_m": round(distancia_percorrida_m, 2),
-        "distancia_restante_m": round(distancia_restante_m, 2),
-        "progresso_percentual": round(progresso_percentual, 2),
-        "eta_segundos": eta,
-        "horario_estimado_chegada": (agora + timedelta(seconds=eta)).isoformat(),
-        "tempo_decorrido_segundos": round(max(0.0, tempo_decorrido_s), 2),
-        "tempo_total_estimado_segundos": round(
-            _eta_segundos(distancia_total_m, velocidade_ms, "executando"),
-            2,
-        ),
-        "tempo_restante_segundos": eta,
+        "latitude": estado.ponto.latitude,
+        "longitude": estado.ponto.longitude,
+        "altitude": estado.ponto.altitude_m,
+        "velocidade_m_s": estado.velocidade_ms,
+        "velocidade_simulacao": velocidade,
+        "distancia_percorrida_m": round(estado.distancia_m, 2),
+        "distancia_restante_m": round(max(0.0, total_m - estado.distancia_m), 2),
+        "progresso_percentual": round(100.0 * estado.distancia_m / total_m, 2) if total_m else 100.0,
+        "eta_segundos": restante_s,
+        "tempo_restante_segundos": restante_s,
+        "horario_estimado_chegada": (agora + timedelta(seconds=restante_s)).isoformat(),
+        "tempo_decorrido_segundos": round(min(tempo_s, plano.duracao_s) / velocidade, 2),
+        "tempo_total_estimado_segundos": round(plano.duracao_s / velocidade, 2),
     }
 
 
-def _interpolar_waypoint(origem: dict, destino: dict, proporcao: float) -> dict:
-    return {
-        "latitude": origem["latitude"] + (destino["latitude"] - origem["latitude"]) * proporcao,
-        "longitude": origem["longitude"] + (destino["longitude"] - origem["longitude"]) * proporcao,
-        "altitude": origem["altitude"] + (destino["altitude"] - origem["altitude"]) * proporcao,
-    }
+# =============================================================================
+# EXECUÇÃO
+# =============================================================================
 
-
-def _calcular_direcao_graus(origem: dict, destino: dict) -> float:
-    delta_lat = destino["latitude"] - origem["latitude"]
-    delta_lng = destino["longitude"] - origem["longitude"]
-    angulo = math.degrees(math.atan2(delta_lng, delta_lat))
-    return (angulo + 360.0) % 360.0
-
-
-def _pedido_id_por_waypoint(waypoint: dict) -> int | None:
-    label = str(waypoint.get("label", ""))
-    match = re.search(r"Pedido\s+#(\d+)", label)
-    if match is None:
-        return None
-
-    return int(match.group(1))
-
-
-def _resolver_pedido_waypoint(
-    waypoint: dict,
-    pedidos: List[object],
-) -> object | None:
-    pedido_id = _pedido_id_por_waypoint(waypoint)
-
-    if pedido_id is not None:
-        for pedido in pedidos:
-            if getattr(pedido, "id", None) == pedido_id:
-                return pedido
-
-    latitude = _safe_float(waypoint.get("latitude"))
-    longitude = _safe_float(waypoint.get("longitude"))
-
-    for pedido in pedidos:
-        if (
-            math.isclose(
-                _safe_float(getattr(pedido, "latitude", None)),
-                latitude,
-                abs_tol=1e-6,
-            )
-            and math.isclose(
-                _safe_float(getattr(pedido, "longitude", None)),
-                longitude,
-                abs_tol=1e-6,
-            )
-        ):
-            return pedido
-
-    return None
-
-
-async def _buscar_contexto_rota(
+async def _emitir_quadro(
     db: AsyncSession,
-    rota_id: int,
-) -> Tuple[object, object, List[object], List[dict]]:
-    rota_repo = RotaRepository(db)
-    drone_repo = DroneRepository(db)
-    pedido_repo = PedidoRepository(db)
-
-    rota = await rota_repo.buscar_por_id(rota_id)
-    if rota is None:
-        raise RuntimeError(f"Rota {rota_id} nao encontrada para simulacao.")
-
-    drone = await drone_repo.buscar_por_id(rota.drone_id)
-    if drone is None:
-        raise RuntimeError(f"Drone '{rota.drone_id}' nao encontrado para simulacao.")
-
-    pedidos = await pedido_repo.buscar_por_ids(list(rota.pedido_ids or []))
-    waypoints = _normalizar_waypoints(list(getattr(rota, "waypoints_json", []) or []))
-    return rota, drone, pedidos, waypoints
-
-
-async def _emitir_frame_inicial(
-    db: AsyncSession,
-    *,
-    rota: object,
-    drone: object,
-    waypoints: List[dict],
-) -> None:
-    if not waypoints:
-        return
-
-    origem = waypoints[0]
-    proximo = waypoints[1] if len(waypoints) > 1 else waypoints[0]
-    direcao = _calcular_direcao_graus(origem, proximo)
-    velocidade_ms = max(
-        _safe_float(getattr(drone, "velocidade_ms", 0.0), SIMULACAO_VELOCIDADE_MIN_MS),
-        SIMULACAO_VELOCIDADE_MIN_MS,
-    )
-    distancia_total_m = _distancia_total_rota_m(waypoints)
-    extra_payload = _payload_simulacao(
-        drone_id=rota.drone_id,
-        status_simulacao="executando",
-        latitude=origem["latitude"],
-        longitude=origem["longitude"],
-        altitude=origem["altitude"],
-        velocidade_ms=velocidade_ms,
-        distancia_percorrida_m=0.0,
-        distancia_total_m=distancia_total_m,
-        tempo_decorrido_s=0.0,
-    )
-
+    drone: Any,
+    plano: PlanoVoo,
+    tempo_s: float,
+    bateria_pct: float,
+    status: str,
+    velocidade: float,
+) -> dict:
+    estado = plano.estado(tempo_s)
+    extra = payload_simulacao(drone.id, plano, estado, tempo_s, velocidade)
     await processar_telemetria(
         db,
-        drone_id=rota.drone_id,
-        latitude=origem["latitude"],
-        longitude=origem["longitude"],
-        altitude_m=origem["altitude"],
-        velocidade_ms=velocidade_ms,
-        bateria_pct=float(getattr(drone, "bateria_pct", 1.0) or 1.0),
+        drone_id=drone.id,
+        latitude=estado.ponto.latitude,
+        longitude=estado.ponto.longitude,
+        altitude_m=estado.ponto.altitude_m,
+        velocidade_ms=estado.velocidade_ms,
+        bateria_pct=bateria_pct,
         vento_ms=0.0,
-        direcao_vento=direcao,
-        status="em_voo",
-        direcao=direcao,
-        extra_payload=extra_payload,
+        direcao_vento=0.0,
+        status=status,
+        direcao=estado.direcao_graus,
+        extra_payload=extra,
+    )
+    return extra
+
+
+async def _voar(
+    plano: PlanoVoo,
+    tempo_inicial_s: float,
+    quadro: Callable[[float], Coroutine[Any, Any, Optional[float]]],
+) -> None:
+    """
+    Avança o relógio da missão até o fim do plano.
+
+    `quadro` devolve a velocidade de simulação vigente, que pode mudar durante o
+    voo, ou None para encerrar.
+    """
+    tempo_s = tempo_inicial_s
+    marca = monotonic()
+    while True:
+        velocidade = await quadro(tempo_s)
+        if velocidade is None:
+            return
+        # Não ultrapassa o fim da missão, para que ela termine na hora prevista.
+        falta_s = (plano.duracao_s - tempo_s) / velocidade - (monotonic() - marca)
+        await asyncio.sleep(min(SIMULACAO_INTERVALO_S, max(0.0, falta_s)))
+        agora = monotonic()
+        tempo_s = min(plano.duracao_s, tempo_s + (agora - marca) * velocidade)
+        marca = agora
+
+
+async def _instante_atual(db: AsyncSession, rota: Any, drone: Any, plano: PlanoVoo) -> float:
+    """Ponto da missão em que a rota está, pelas entregas feitas e pela posição."""
+    pedidos = await PedidoRepository(db).buscar_por_ids(rota.pedido_ids)
+    feitas = 0
+    for pedido in pedidos:
+        if pedido.status not in STATUS_TERMINAIS:
+            break
+        feitas += 1
+    if drone.latitude_atual is None or drone.longitude_atual is None:
+        return 0.0
+    if feitas == 0 and not any(p.status == StatusPedido.EM_VOO for p in pedidos):
+        return 0.0   # recém-despachada: parte do depósito
+    return plano.tempo_na_posicao(feitas, drone.latitude_atual, drone.longitude_atual)
+
+
+async def _simular_rota(rota_id: int) -> None:
+    async with AsyncSessionLocal() as db:
+        rota = await RotaRepository(db).buscar_por_id(rota_id)
+        drone = await DroneRepository(db).buscar_por_id(rota.drone_id)
+        plano = plano_da_rota(rota, drone)
+        tempo_inicial_s = await _instante_atual(db, rota, drone, plano)
+        if rota.velocidade_simulacao is None:   # despachada antes de existir a opção
+            await RotaRepository(db).definir_velocidade_simulacao(
+                rota_id, SIMULACAO_TEMPO_MULTIPLICADOR)
+            await db.commit()
+
+    bateria_inicial = drone.bateria_pct
+    distancia_inicial_m = plano.estado(tempo_inicial_s).distancia_m
+    autonomia_m = drone.autonomia_max_km * 1000.0
+    log.info(
+        "Simulação da rota %s: %.0f m em %.0f s, a partir de %.0f s.",
+        rota_id, plano.distancia_total_m, plano.duracao_s, tempo_inicial_s,
     )
 
-
-async def _concluir_rota_simulada(
-    db: AsyncSession,
-    *,
-    rota: object,
-    pedidos: List[object],
-    pedidos_entregues: set[int],
-) -> None:
-    rota_repo = RotaRepository(db)
-    pedido_repo = PedidoRepository(db)
-    drone_repo = DroneRepository(db)
-    historico_repo = HistoricoRepository(db)
-
-    pedidos_restantes = [
-        pedido for pedido in pedidos if getattr(pedido, "id", None) not in pedidos_entregues
-    ]
-
-    await rota_repo.atualizar_status(rota.id, "concluida")
-
-    if pedidos_restantes:
-        await pedido_repo.atualizar_status_lote(
-            ids=[pedido.id for pedido in pedidos_restantes],
-            status="entregue",
-            operacao=OperacaoTransicaoPedido.ROTAS_CONCLUIR,
-            rota_id=rota.id,
-            drone_id=rota.drone_id,
-        )
-
-    dist_por_pedido = _safe_float(getattr(rota, "distancia_km", 0.0)) / max(len(pedidos), 1)
-    for pedido in pedidos_restantes:
-        janela_ok = True
-        if getattr(pedido, "janela_fim", None):
-            janela_ok = utc_now() <= ensure_datetime_utc(pedido.janela_fim)
-        await historico_repo.criar(
-            pedido_id=pedido.id,
-            rota_id=rota.id,
-            drone_id=rota.drone_id,
-            farmacia_id=pedido.farmacia_id,
-            prioridade=pedido.prioridade,
-            peso_kg=pedido.peso_kg,
-            distancia_km=dist_por_pedido,
-            tempo_real_min=_safe_float(getattr(rota, "tempo_min", 0.0)),
-            entregue_no_prazo=janela_ok,
-        )
-
-    await drone_repo.incrementar_missoes(rota.drone_id)
-
-
-async def _executar_simulacao_rota(
-    rota_id: int,
-    *,
-    emitir_frame_inicial: bool = True,
-) -> None:
-    try:
+    async def quadro(tempo_s: float) -> Optional[float]:
         async with AsyncSessionLocal() as db:
-            rota, drone, pedidos, waypoints = await _buscar_contexto_rota(db, rota_id)
-            pedido_repo = PedidoRepository(db)
+            # Trava a rota: concluir ou abortar pela API espera o fim do quadro.
+            rota = await RotaRepository(db).buscar_por_id(rota_id, bloquear=True)
+            if rota is None or rota.status != "em_execucao":
+                log.info("Simulação da rota %s encerrada: rota não está em execução.", rota_id)
+                return None
+            velocidade = rota.velocidade_simulacao   # relida a cada quadro
 
-            if len(waypoints) < 2:
-                log.warning("Rota %s sem waypoints suficientes para simulacao.", rota_id)
-                return
-
-            if emitir_frame_inicial:
-                await _emitir_frame_inicial(db, rota=rota, drone=drone, waypoints=waypoints)
-                await db.commit()
-
-            intervalo_telemetria_s = SIMULACAO_TELEMETRIA_INTERVALO_S
-            velocidade_ms = max(
-                _safe_float(getattr(drone, "velocidade_ms", 0.0), SIMULACAO_VELOCIDADE_MIN_MS),
-                SIMULACAO_VELOCIDADE_MIN_MS,
-            )
-            autonomia_m = max(_safe_float(getattr(drone, "autonomia_max_km", 0.0), 1.0) * 1000.0, 1.0)
-            bateria_pct = float(getattr(drone, "bateria_pct", 1.0) or 1.0)
-            pedidos_entregues: set[int] = set()
-            distancia_total_rota_m = _distancia_total_rota_m(waypoints)
-            distancia_rota_percorrida_m = 0.0
-            inicio_rota = monotonic()
-
-            log.info(
-                "Simulacao da rota %s iniciada em 1x: %.2f m, telemetria a cada %.1fs.",
-                rota_id,
-                distancia_total_rota_m,
-                intervalo_telemetria_s,
-            )
-
-            for indice in range(len(waypoints) - 1):
-                origem = waypoints[indice]
-                destino = waypoints[indice + 1]
-                direcao = _calcular_direcao_graus(origem, destino)
-                distancia_total_m = _distancia_segmento_m(origem, destino)
-
-                if distancia_total_m <= 0:
-                    continue
-
-                progresso_m = 0.0
-                inicio_segmento = monotonic()
-                proximo_tick = inicio_segmento + intervalo_telemetria_s
-                progresso_anterior_m = 0.0
-                while progresso_m < distancia_total_m:
-                    await asyncio.sleep(max(0.0, proximo_tick - monotonic()))
-                    tempo_segmento_s = monotonic() - inicio_segmento
-                    progresso_m = min(distancia_total_m, velocidade_ms * tempo_segmento_s)
-                    trecho_m = max(0.0, progresso_m - progresso_anterior_m)
-                    progresso_anterior_m = progresso_m
-                    proporcao = progresso_m / distancia_total_m
-                    ponto = _interpolar_waypoint(origem, destino, proporcao)
-                    bateria_pct = max(0.0, bateria_pct - (trecho_m / autonomia_m))
-                    if progresso_m >= distancia_total_m:
-                        break
-
-                    distancia_total_percorrida_m = distancia_rota_percorrida_m + progresso_m
-                    tempo_decorrido_s = monotonic() - inicio_rota
-                    extra_payload = _payload_simulacao(
-                        drone_id=rota.drone_id,
-                        status_simulacao="executando",
-                        latitude=ponto["latitude"],
-                        longitude=ponto["longitude"],
-                        altitude=ponto["altitude"],
-                        velocidade_ms=velocidade_ms,
-                        distancia_percorrida_m=distancia_total_percorrida_m,
-                        distancia_total_m=distancia_total_rota_m,
-                        tempo_decorrido_s=tempo_decorrido_s,
-                    )
-
-                    await processar_telemetria(
-                        db,
-                        drone_id=rota.drone_id,
-                        latitude=ponto["latitude"],
-                        longitude=ponto["longitude"],
-                        altitude_m=ponto["altitude"],
-                        velocidade_ms=velocidade_ms,
-                        bateria_pct=bateria_pct,
-                        vento_ms=0.0,
-                        direcao_vento=direcao,
-                        status="em_voo",
-                        direcao=direcao,
-                        extra_payload=extra_payload,
-                    )
-                    await db.commit()
-                    log.debug(
-                        "Telemetria simulada rota=%s progresso=%.1f%% eta=%ss",
-                        rota_id,
-                        extra_payload["progresso_percentual"],
-                        extra_payload["eta_segundos"],
-                    )
-                    proximo_tick += intervalo_telemetria_s
-
-                distancia_rota_percorrida_m += distancia_total_m
-
-                pedido_waypoint = _resolver_pedido_waypoint(destino, pedidos)
-                if (
-                    pedido_waypoint is not None
-                    and not getattr(pedido_waypoint, "status", None) == StatusPedido.ENTREGUE
-                    and getattr(pedido_waypoint, "id", None) not in pedidos_entregues
-                ):
-                    await pedido_repo.atualizar_status_lote(
-                        ids=[pedido_waypoint.id],
-                        status=StatusPedido.ENTREGUE,
+            estado = plano.estado(tempo_s)
+            pedidos = await PedidoRepository(db).buscar_por_ids(rota.pedido_ids)
+            for indice, pedido in enumerate(pedidos[: estado.entregas_feitas]):
+                if pedido.status not in STATUS_TERMINAIS:
+                    parada = plano.pontos[indice + 1]
+                    await registrar_entrega(
+                        db, rota=rota, pedido=pedido,
                         operacao=OperacaoTransicaoPedido.ROTAS_CONCLUIR,
-                        rota_id=rota.id,
-                        drone_id=rota.drone_id,
+                        latitude=parada.latitude, longitude=parada.longitude,
+                        tempo_voo_s=plano.instante_entrega(indice),
                     )
-                    pedidos_entregues.add(pedido_waypoint.id)
-                    pedido_waypoint.status = StatusPedido.ENTREGUE
 
-            ponto_final = waypoints[-1]
-            payload_final = _payload_simulacao(
-                drone_id=rota.drone_id,
-                status_simulacao="concluido",
-                latitude=ponto_final["latitude"],
-                longitude=ponto_final["longitude"],
-                altitude=ponto_final["altitude"],
-                velocidade_ms=0.0,
-                distancia_percorrida_m=distancia_total_rota_m,
-                distancia_total_m=distancia_total_rota_m,
-                tempo_decorrido_s=monotonic() - inicio_rota,
-            )
-            await processar_telemetria(
-                db,
-                drone_id=rota.drone_id,
-                latitude=ponto_final["latitude"],
-                longitude=ponto_final["longitude"],
-                altitude_m=ponto_final["altitude"],
-                velocidade_ms=0.0,
-                bateria_pct=bateria_pct,
-                vento_ms=0.0,
-                direcao_vento=0.0,
-                status="aguardando",
-                direcao=0.0,
-                extra_payload=payload_final,
-            )
-            await _concluir_rota_simulada(
-                db,
-                rota=rota,
-                pedidos=pedidos,
-                pedidos_entregues=pedidos_entregues,
+            consumo = (estado.distancia_m - distancia_inicial_m) / autonomia_m
+            if estado.concluido:
+                await concluir_rota(db, rota_id)
+            await _emitir_quadro(
+                db, drone, plano, tempo_s,
+                bateria_pct=max(0.0, bateria_inicial - consumo),
+                status="aguardando" if estado.concluido else "em_voo",
+                velocidade=velocidade,
             )
             await db.commit()
-            log.info(
-                "Simulacao da rota %s concluida em 1x.",
-                rota_id,
+        return None if estado.concluido else velocidade
+
+    await _voar(plano, tempo_inicial_s, quadro)
+    log.info("Simulação da rota %s encerrada.", rota_id)
+
+
+async def _simular_retorno(drone_id: str) -> None:
+    """Voo direto da posição atual ao depósito, após aborto ou retorno manual."""
+    async with AsyncSessionLocal() as db:
+        drone = await DroneRepository(db).buscar_por_id(drone_id)
+        deposito = await FarmaciaRepository(db).buscar_deposito_principal()
+        ultimas = await RotaRepository(db).listar_recentes(1, drone_id, status="abortada")
+
+    # A volta mantém a velocidade escolhida para a missão interrompida.
+    velocidade = (
+        ultimas[0].velocidade_simulacao if ultimas else None
+    ) or SIMULACAO_TEMPO_MULTIPLICADOR
+    if deposito is None:
+        raise RuntimeError("Nenhum depósito ativo para o retorno.")
+    destino = PontoVoo(deposito.latitude, deposito.longitude, DRONE_ALTITUDE_VOO_M)
+    origem = destino
+    if drone.latitude_atual is not None and drone.longitude_atual is not None:
+        origem = PontoVoo(drone.latitude_atual, drone.longitude_atual, DRONE_ALTITUDE_VOO_M)
+
+    plano = PlanoVoo([origem, destino], drone.velocidade_ms, 0.0)
+    bateria_inicial = drone.bateria_pct
+    autonomia_m = drone.autonomia_max_km * 1000.0
+
+    async def quadro(tempo_s: float) -> Optional[float]:
+        async with AsyncSessionLocal() as db:
+            atual = await DroneRepository(db).buscar_por_id(drone_id, bloquear=True)
+            if atual is None or atual.status != "retornando":
+                return None
+            estado = plano.estado(tempo_s)
+            await _emitir_quadro(
+                db, drone, plano, tempo_s,
+                bateria_pct=max(0.0, bateria_inicial - estado.distancia_m / autonomia_m),
+                status="aguardando" if estado.concluido else "retornando",
+                velocidade=velocidade,
             )
-    except asyncio.CancelledError:
-        log.info("Simulacao da rota %s cancelada.", rota_id)
-        raise
-    except Exception:
-        log.exception("Falha ao executar simulacao da rota %s.", rota_id)
-    finally:
-        _tarefas_por_rota.pop(rota_id, None)
+            await db.commit()
+        return None if estado.concluido else velocidade
+
+    await _voar(plano, 0.0, quadro)
+    log.info("Drone %s de volta ao depósito.", drone_id)
 
 
-def iniciar_simulacao_rota_em_background(
-    rota_id: int,
-    *,
-    emitir_frame_inicial: bool = True,
-) -> bool:
+# =============================================================================
+# CONTROLE DAS TAREFAS
+# =============================================================================
+
+def _iniciar_tarefa(chave: str, coro: Callable[[], Coroutine[Any, Any, None]]) -> bool:
     if not SIMULACAO_VOO_HABILITADA:
-        log.info("Simulacao automatica desabilitada; rota %s aguardara telemetria externa.", rota_id)
+        log.info("Simulação desabilitada; %s aguardará telemetria externa.", chave)
+        return False
+    atual = _tarefas.get(chave)
+    if atual is not None and not atual.done():
         return False
 
-    tarefa_atual = _tarefas_por_rota.get(rota_id)
-    if tarefa_atual is not None and not tarefa_atual.done():
-        return False
+    async def executar() -> None:
+        try:
+            await coro()
+        except asyncio.CancelledError:
+            log.info("Simulação %s cancelada.", chave)
+            raise
+        except Exception:
+            log.exception("Falha na simulação %s.", chave)
 
-    _tarefas_por_rota[rota_id] = asyncio.create_task(
-        _executar_simulacao_rota(rota_id, emitir_frame_inicial=emitir_frame_inicial),
-        name=f"simulacao-rota-{rota_id}",
+    tarefa = asyncio.create_task(executar(), name=f"simulacao-{chave}")
+    _tarefas[chave] = tarefa
+    tarefa.add_done_callback(
+        lambda t: _tarefas.pop(chave, None) if _tarefas.get(chave) is t else None
     )
     return True
 
 
-def cancelar_simulacao_rota(rota_id: int) -> bool:
-    tarefa = _tarefas_por_rota.get(rota_id)
-    if tarefa is None or tarefa.done():
-        return False
+async def _cancelar_tarefas(chaves: List[str]) -> int:
+    """Cancela e espera o término, para que nada mais seja gravado depois."""
+    ativas = [t for t in map(_tarefas.get, chaves) if t is not None and not t.done()]
+    for tarefa in ativas:
+        tarefa.cancel()
+    await asyncio.gather(*ativas, return_exceptions=True)
+    return len(ativas)
 
-    tarefa.cancel()
-    return True
+
+def iniciar_simulacao_rota_em_background(rota_id: int) -> bool:
+    """Inicia (ou retoma) o voo simulado de uma rota em execução."""
+    return _iniciar_tarefa(f"rota:{rota_id}", lambda: _simular_rota(rota_id))
 
 
-async def emitir_primeiro_frame_rota(rota_id: int) -> bool:
+def iniciar_retorno_em_background(drone_id: str) -> bool:
+    """Inicia o voo simulado de volta ao depósito."""
+    return _iniciar_tarefa(f"retorno:{drone_id}", lambda: _simular_retorno(drone_id))
+
+
+async def cancelar_simulacao_rota(rota_id: int) -> bool:
+    return await _cancelar_tarefas([f"rota:{rota_id}"]) > 0
+
+
+async def encerrar_simulacoes() -> None:
+    """Para todas as simulações; o banco guarda o necessário para retomá-las."""
+    await _cancelar_tarefas(list(_tarefas))
+
+
+async def retomar_simulacoes() -> int:
+    """
+    Retoma, na inicialização da API, as missões que estavam em andamento.
+
+    Sem isso, um reinício deixaria rota, drone e pedidos presos "em voo".
+    """
+    if not SIMULACAO_VOO_HABILITADA:
+        return 0
     async with AsyncSessionLocal() as db:
-        rota, drone, _pedidos, waypoints = await _buscar_contexto_rota(db, rota_id)
-        if not waypoints:
-            return False
+        rotas = await RotaRepository(db).listar_por_status("em_execucao")
+        retornando = await DroneRepository(db).listar(status="retornando")
+    iniciadas = sum(iniciar_simulacao_rota_em_background(r.id) for r in rotas)
+    iniciadas += sum(iniciar_retorno_em_background(d.id) for d in retornando)
+    if iniciadas:
+        log.info("%s simulação(ões) retomada(s) após reinício.", iniciadas)
+    return iniciadas
 
-        await _emitir_frame_inicial(db, rota=rota, drone=drone, waypoints=waypoints)
+
+async def emitir_primeiro_frame_rota(rota_id: int) -> Optional[dict]:
+    """Emite o quadro de decolagem e devolve o progresso; None se não for possível."""
+    async with AsyncSessionLocal() as db:
+        rota = await RotaRepository(db).buscar_por_id(rota_id)
+        drone = await DroneRepository(db).buscar_por_id(rota.drone_id)
+        payload = await _emitir_quadro(
+            db, drone, plano_da_rota(rota, drone), 0.0,
+            bateria_pct=drone.bateria_pct, status="em_voo",
+            velocidade=rota.velocidade_simulacao or 1.0,
+        )
         await db.commit()
-        return True
+        return payload

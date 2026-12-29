@@ -1,20 +1,16 @@
 # =============================================================================
-# banco/repositories/historico_repo.py
+# bd/repositories/historico_repo.py
 # Operacoes de banco para historico_entregas e KPIs
 # =============================================================================
 
 from __future__ import annotations
 
-import logging
 from typing import List, Optional
 
-from sqlalchemy import case, func, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bd.models import Farmacia, HistoricoEntrega
-
-log = logging.getLogger(__name__)
 
 
 class HistoricoRepository:
@@ -46,7 +42,6 @@ class HistoricoRepository:
         )
         self.db.add(registro)
         await self.db.flush()
-        await self.db.refresh(registro)
         return registro
 
     async def listar(
@@ -64,43 +59,18 @@ class HistoricoRepository:
         result = await self.db.execute(query)
         return list(result.scalars().all())
 
+    async def totais_por_drone(self, drone_id: str) -> dict:
+        """Entregas e distância acumuladas por um drone."""
+        result = await self.db.execute(
+            select(
+                func.count(HistoricoEntrega.id).label("entregas"),
+                func.coalesce(func.sum(HistoricoEntrega.distancia_km), 0.0).label("distancia_km"),
+            ).where(HistoricoEntrega.drone_id == drone_id)
+        )
+        return dict(result.mappings().one())
+
     async def kpis_gerais(self) -> dict:
-        """
-        Usa a view analitica quando disponivel. Em bancos sem a view ou com
-        schema desatualizado, cai para agregacao direta na tabela.
-        """
-        try:
-            result = await self.db.execute(text("SELECT * FROM vw_kpis_gerais"))
-            row = result.mappings().fetchone()
-            if row:
-                return dict(row)
-        except SQLAlchemyError as exc:
-            await self.db.rollback()
-            log.warning(
-                "Falha ao consultar vw_kpis_gerais; usando fallback em tabela. erro=%s",
-                exc,
-            )
-
-        return await self._kpis_gerais_fallback()
-
-    async def kpis_por_farmacia(self) -> list:
-        """
-        Usa a view analitica por farmacia quando disponivel. Em bancos sem a
-        view ou com schema divergente, recalcula via SQLAlchemy.
-        """
-        try:
-            result = await self.db.execute(text("SELECT * FROM vw_entregas_por_farmacia"))
-            return [dict(r) for r in result.mappings().fetchall()]
-        except SQLAlchemyError as exc:
-            await self.db.rollback()
-            log.warning(
-                "Falha ao consultar vw_entregas_por_farmacia; usando fallback em tabela. erro=%s",
-                exc,
-            )
-
-        return await self._kpis_por_farmacia_fallback()
-
-    async def _kpis_gerais_fallback(self) -> dict:
+        """Totais e médias de todas as entregas registradas."""
         query = select(
             func.count(HistoricoEntrega.id).label("total_entregas"),
             func.coalesce(
@@ -124,7 +94,8 @@ class HistoricoRepository:
         dados["taxa_pontualidade_pct"] = (no_prazo * 100.0 / total) if total else 0.0
         return dados
 
-    async def _kpis_por_farmacia_fallback(self) -> list:
+    async def kpis_por_farmacia(self) -> list:
+        """As mesmas métricas, agrupadas pela farmácia do pedido."""
         query = (
             select(
                 HistoricoEntrega.farmacia_id.label("farmacia_id"),

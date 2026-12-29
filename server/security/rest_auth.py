@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 import hmac
 from dataclasses import dataclass
 from typing import Callable
@@ -27,10 +26,6 @@ class AuthContext:
 
 
 def _auth_habilitada(request: Request) -> bool:
-    if "PYTEST_CURRENT_TEST" in os.environ and not getattr(
-        request.app.state, "force_rest_auth_for_tests", False
-    ):
-        return False
     return getattr(request.app.state, "rest_auth_enabled", REST_AUTH_ENABLED)
 
 

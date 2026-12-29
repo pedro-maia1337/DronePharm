@@ -60,7 +60,7 @@ def _telem(id=1, drone_id="DP-01", bateria=0.75, vento=3.5):
         id=id, drone_id=drone_id,
         latitude=-19.93, longitude=-43.95, altitude_m=50.0,
         velocidade_ms=10.2, bateria_pct=bateria,
-        vento_ms=vento, direcao_vento=180.0, status="em_voo",
+        vento_ms=vento, direcao_vento=180.0, direcao=90.0, status="em_voo",
         criado_em=datetime(2025, 6, 1, 12, 0),
     )
 
@@ -74,7 +74,7 @@ def _log_orm(id=1, nivel="INFO", categoria="SISTEMA"):
     )
 
 
-def _rastr(id=1, pedido_id=1, status_de="pendente", status_para="em_rota"):
+def _rastr(id=1, pedido_id=1, status_de="pendente", status_para="calculado"):
     return SimpleNamespace(
         id=id, pedido_id=pedido_id, status_de=status_de, status_para=status_para,
         drone_id="DP-01", rota_id=1,
@@ -147,7 +147,7 @@ def client():
     app.dependency_overrides[get_db] = _fake_db
 
     _sync_telem = AsyncMock(
-        return_value={"pedido_ids": [], "eta_seg": None, "eventos": []}
+        return_value={"pedido_id": None, "pedido_ids": [], "eta_seg": None, "status_missao": None}
     )
     # Mocka init_db e close_db para que o lifespan não tente conectar ao banco real
     with patch("bd.database.engine",             _make_engine_mock(db_ok=True)), \
@@ -155,7 +155,7 @@ def client():
          patch("bd.database.init_db",           AsyncMock()), \
          patch("bd.database.close_db",          AsyncMock()), \
          patch("bd.database.check_db_connection", AsyncMock(return_value=True)), \
-         patch("server.routers.telemetria.sincronizar_pedidos_apos_telemetria", _sync_telem, create=True):
+         patch("server.services.telemetria_runtime.sincronizar_pedidos_apos_telemetria", _sync_telem):
         with TestClient(app) as c:
             yield c
 
@@ -182,14 +182,14 @@ def client_db_offline():
     app.dependency_overrides[get_db] = _fake_db
 
     _sync_telem = AsyncMock(
-        return_value={"pedido_ids": [], "eta_seg": None, "eventos": []}
+        return_value={"pedido_id": None, "pedido_ids": [], "eta_seg": None, "status_missao": None}
     )
     with patch("bd.database.engine",             _make_engine_mock(db_ok=False)), \
          patch("bd.database.AsyncSessionLocal", _make_session_factory_mock()), \
          patch("bd.database.init_db",           AsyncMock()), \
          patch("bd.database.close_db",          AsyncMock()), \
          patch("bd.database.check_db_connection", AsyncMock(return_value=False)), \
-         patch("server.routers.telemetria.sincronizar_pedidos_apos_telemetria", _sync_telem, create=True):
+         patch("server.services.telemetria_runtime.sincronizar_pedidos_apos_telemetria", _sync_telem):
         with TestClient(app) as c:
             yield c
 
@@ -208,8 +208,6 @@ class TestStatusSistema:
     def test_root_contem_versao(self, client):
         assert isinstance(client.get("/").json(), dict)
 
-    # CORREÇÃO: health usa `from banco.database import check_db_connection` localmente.
-    # O mock está no fixture (patch de banco.database.check_db_connection=True).
     def test_health_retorna_200(self, client):
         r = client.get("/health")
         assert r.status_code == 200
@@ -217,7 +215,7 @@ class TestStatusSistema:
     def test_health_retorna_json(self, client):
         assert isinstance(client.get("/health").json(), dict)
 
-    # CORREÇÃO: usa fixture separada com check_db_connection=False
+    # usa fixture separada com check_db_connection=False
     def test_health_retorna_503_quando_db_offline(self, client_db_offline):
         r = client_db_offline.get("/health")
         assert r.status_code == 503
@@ -232,7 +230,7 @@ class TestRotasCalculo:
     def _payload_rotas(self, drone_id="DP-01", pedido_ids=None):
         return {"drone_id": drone_id, "pedido_ids": pedido_ids or [1, 2]}
 
-    # CORREÇÃO: router verifica PEDIDOS primeiro (buscar_por_ids), depois DRONE.
+    # router verifica PEDIDOS primeiro (buscar_por_ids), depois DRONE.
     # Para testar drone inexistente, os pedidos devem ser encontrados e estar pendentes.
     def test_calcular_rotas_drone_inexistente_retorna_404(self, client):
         with patch("server.services.roteirizacao_service.PedidoRepository") as PR, \
@@ -244,7 +242,7 @@ class TestRotasCalculo:
             r = client.post("/api/v1/rotas/calcular", json=self._payload_rotas())
         assert r.status_code == 404
 
-    # CORREÇÃO: router retorna 404 quando nenhum pedido pendente encontrado
+    # router retorna 404 quando nenhum pedido pendente encontrado
     def test_calcular_rotas_sem_pedidos_disponiveis_retorna_422(self, client):
         with patch("server.services.roteirizacao_service.PedidoRepository") as PR, \
              patch("server.services.roteirizacao_service.DroneRepository") as DR:
@@ -253,7 +251,7 @@ class TestRotasCalculo:
             r = client.post("/api/v1/rotas/calcular", json=self._payload_rotas())
         assert r.status_code in (404, 422)
 
-    # CORREÇÃO: router chama rota_repo.listar_recentes (não listar)
+    # router chama rota_repo.listar_recentes (não listar)
     def test_listar_historico_rotas_retorna_200(self, client):
         with patch("server.routers.rotas.RotaRepository") as RR:
             RR.return_value.listar_recentes = AsyncMock(return_value=[_rota(1), _rota(2)])
@@ -280,7 +278,7 @@ class TestRotasCalculo:
         assert r.status_code == 404
 
     def test_concluir_rota_inexistente_retorna_404(self, client):
-        with patch("server.routers.rotas.RotaRepository") as RR:
+        with patch("server.services.missao.RotaRepository") as RR:
             RR.return_value.buscar_por_id = AsyncMock(return_value=None)
             r = client.patch("/api/v1/rotas/9999/concluir")
         assert r.status_code == 404
@@ -292,7 +290,7 @@ class TestRotasCalculo:
         assert r.status_code == 404
 
     def test_abortar_rota_inexistente_retorna_404(self, client):
-        with patch("server.routers.rotas.RotaRepository") as RR:
+        with patch("server.services.missao.RotaRepository") as RR:
             RR.return_value.buscar_por_id = AsyncMock(return_value=None)
             r = client.patch("/api/v1/rotas/9999/abortar")
         assert r.status_code == 404
@@ -301,45 +299,28 @@ class TestRotasCalculo:
         r = client.post("/api/v1/rotas/calcular", json={"pedido_ids": [1, 2]})
         assert r.status_code == 422
 
-    def test_calcular_rotas_usa_altitude_padrao_quando_cliente_elevacao_indisponivel(self, client):
-        rota_fake = SimpleNamespace(
-            pedidos=[SimpleNamespace(id=1)],
-            waypoints=[],
-            carga_total_kg=0.5,
-            viavel=True,
-            geracoes_ga=0,
-        )
-
+    def test_calcular_rotas_usa_altitude_padrao_quando_elevacao_indisponivel(self, client):
+        elevacao = MagicMock()
+        elevacao.altitude_voo_rota.side_effect = RuntimeError("sem rede")
         with patch("server.services.roteirizacao_service.PedidoRepository") as PR, \
              patch("server.services.roteirizacao_service.DroneRepository") as DR, \
              patch("server.services.roteirizacao_service.RotaRepository") as RR, \
              patch("server.services.roteirizacao_service.FarmaciaRepository") as FR, \
              patch("server.services.roteirizacao_service.cliente_clima", None), \
-             patch("server.services.roteirizacao_service.cliente_elevacao", None), \
-             patch("server.services.roteirizacao_service.construir_matriz_distancias", return_value=[[0.0, 1.0], [1.0, 0.0]]), \
-             patch("server.services.roteirizacao_service.Verificador"), \
-             patch("server.services.roteirizacao_service.otimizar_todas_rotas", return_value=[[1]]), \
-             patch("server.services.roteirizacao_service.calcular_custo_detalhado", return_value={
-                 "distancia_km": 1.0,
-                 "tempo_min": 2.0,
-                 "energia_wh": 3.0,
-                 "carga_kg": 0.5,
-                 "custo_total": 4.0,
-             }), \
-             patch("server.services.roteirizacao_service.ClarkeWright") as CW:
-            PR.return_value.buscar_por_ids = AsyncMock(return_value=[_pedido(1)])
+             patch("server.services.roteirizacao_service.cliente_elevacao", elevacao):
+            pedido = _pedido(1)
+            pedido.latitude = -19.94
+            PR.return_value.buscar_por_ids = AsyncMock(return_value=[pedido])
             PR.return_value.atualizar_status_lote = AsyncMock()
             DR.return_value.buscar_por_id = AsyncMock(return_value=_drone())
-            DR.return_value.atualizar = AsyncMock()
-            RR.return_value.criar = AsyncMock(return_value=123)
+            RR.return_value.criar = AsyncMock(return_value=_rota())
             FR.return_value.buscar_deposito_principal = AsyncMock(return_value=_farmacia(deposito=True))
-            CW.return_value.resolver.return_value = [[1]]
-            CW.return_value.para_objetos_rota.return_value = [rota_fake]
-
             r = client.post("/api/v1/rotas/calcular", json=self._payload_rotas(pedido_ids=[1]))
+            waypoints = RR.return_value.criar.await_args.kwargs["waypoints"]
 
-        assert r.status_code == 200
-        assert r.json()["rotas"][0]["waypoints"] == []
+        assert r.status_code == 200, r.text
+        assert [wp["label"] for wp in waypoints][0] == "Farmácia 1"
+        assert {wp["altitude"] for wp in waypoints} == {50.0}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -363,15 +344,13 @@ class TestTelemetria:
         base.update(overrides)
         return base
 
-    # CORREÇÃO: após salvar telemetria, router chama drone_repo.buscar_disponiveis()
-    # para broadcast de status da frota. Esse método também precisa ser mockado.
     def test_registrar_telemetria_retorna_201(self, client):
-        with patch("server.routers.telemetria.DroneRepository") as DR, \
-             patch("server.routers.telemetria.TelemetriaRepository") as TR, \
-             patch("server.routers.telemetria.manager") as WS:
+        with patch("server.services.telemetria_runtime.DroneRepository") as DR, \
+             patch("server.services.telemetria_runtime.TelemetriaRepository") as TR, \
+             patch("server.services.telemetria_runtime.manager") as WS:
             DR.return_value.buscar_por_id              = AsyncMock(return_value=_drone(status="em_voo"))
-            DR.return_value.atualizar_posicao_e_bateria = AsyncMock()
-            DR.return_value.buscar_disponiveis          = AsyncMock(return_value=[_drone()])
+            DR.return_value.atualizar = AsyncMock()
+            DR.return_value.listar          = AsyncMock(return_value=[_drone()])
             TR.return_value.criar                       = AsyncMock(return_value=_telem())
             WS.broadcast_telemetria   = AsyncMock()
             WS.broadcast_alerta       = AsyncMock()
@@ -380,7 +359,7 @@ class TestTelemetria:
         assert r.status_code == 201
 
     def test_telemetria_drone_inexistente_retorna_404(self, client):
-        with patch("server.routers.telemetria.DroneRepository") as DR:
+        with patch("server.services.telemetria_runtime.DroneRepository") as DR:
             DR.return_value.buscar_por_id = AsyncMock(return_value=None)
             r = client.post("/api/v1/telemetria/", json=self._payload_telem())
         assert r.status_code == 404
@@ -418,24 +397,38 @@ class TestTelemetria:
             r = client.get("/api/v1/telemetria/DP-01/historico")
         assert r.status_code == 200
 
-    # CORREÇÃO: bateria crítica → mesmo fluxo do registrar, precisa de buscar_disponiveis
     def test_bateria_critica_aciona_alerta(self, client):
-        with patch("server.routers.telemetria.DroneRepository") as DR, \
-             patch("server.routers.telemetria.TelemetriaRepository") as TR, \
-             patch("server.routers.telemetria.manager") as WS:
+        with patch("server.services.telemetria_runtime.DroneRepository") as DR, \
+             patch("server.services.telemetria_runtime.TelemetriaRepository") as TR, \
+             patch("server.services.telemetria_runtime.manager") as WS:
             DR.return_value.buscar_por_id              = AsyncMock(return_value=_drone(status="em_voo"))
-            DR.return_value.atualizar_posicao_e_bateria = AsyncMock()
-            DR.return_value.buscar_disponiveis          = AsyncMock(return_value=[_drone()])
+            DR.return_value.atualizar = AsyncMock()
+            DR.return_value.listar          = AsyncMock(return_value=[_drone()])
             TR.return_value.criar                       = AsyncMock(return_value=_telem(bateria=0.18))
             WS.broadcast_telemetria   = AsyncMock()
             WS.broadcast_alerta       = AsyncMock()
             WS.broadcast_status_frota = AsyncMock()
             r = client.post("/api/v1/telemetria/", json=self._payload_telem(bateria_pct=0.18))
         assert r.status_code == 201
+        WS.broadcast_alerta.assert_awaited_once()
 
-    # altitude_m tem ge=0 no schema — negativo é rejeitado com 422
-    def test_telemetria_altitude_negativa_aceita(self, client):
-        r = client.post("/api/v1/telemetria/", json=self._payload_telem(altitude_m=-5.0))
+    def test_bateria_que_ja_estava_critica_nao_repete_alerta(self, client):
+        with patch("server.services.telemetria_runtime.DroneRepository") as DR, \
+             patch("server.services.telemetria_runtime.TelemetriaRepository") as TR, \
+             patch("server.services.telemetria_runtime.manager") as WS:
+            DR.return_value.buscar_por_id = AsyncMock(return_value=_drone(status="em_voo", bateria=0.18))
+            DR.return_value.atualizar = AsyncMock()
+            DR.return_value.listar    = AsyncMock(return_value=[_drone()])
+            TR.return_value.criar     = AsyncMock(return_value=_telem(bateria=0.17))
+            WS.broadcast_telemetria   = AsyncMock()
+            WS.broadcast_alerta       = AsyncMock()
+            WS.broadcast_status_frota = AsyncMock()
+            r = client.post("/api/v1/telemetria/", json=self._payload_telem(bateria_pct=0.17))
+        assert r.status_code == 201
+        WS.broadcast_alerta.assert_not_awaited()
+
+    def test_telemetria_com_coordenada_fora_do_globo_retorna_422(self, client):
+        r = client.post("/api/v1/telemetria/", json=self._payload_telem(latitude=-91.0))
         assert r.status_code == 422
 
 
@@ -445,54 +438,17 @@ class TestTelemetria:
 
 class TestFrota:
 
-    def test_status_frota_retorna_200(self, client):
-        # status_frota faz db.execute(DISTINCT ON ...) direto na sessão → configura MagicMock síncrono.
-        from bd.database import get_db
-
-        mock_result = MagicMock()
-        mock_result.mappings.return_value.all.return_value = []
-
-        async def _fake_db_com_execute():
-            sess = AsyncMock()
-            sess.commit   = AsyncMock()
-            sess.rollback = AsyncMock()
-            sess.close    = AsyncMock()
-            sess.execute  = AsyncMock(return_value=mock_result)
-            yield sess
-
+    def test_status_frota_resume_por_status(self, client):
         with patch("server.routers.frota.DroneRepository") as DR, \
              patch("server.routers.frota.TelemetriaRepository") as TR:
-            DR.return_value.listar        = AsyncMock(return_value=[_drone("DP-01"), _drone("DP-02", "em_voo", 0.65)])
-            TR.return_value.buscar_ultima = AsyncMock(return_value=None)
-            client.app.dependency_overrides[get_db] = _fake_db_com_execute
+            DR.return_value.listar = AsyncMock(
+                return_value=[_drone("DP-01"), _drone("DP-02", "em_voo", 0.65)])
+            TR.return_value.buscar_ultimas_por_drones = AsyncMock(return_value={"DP-02": _telem()})
             r = client.get("/api/v1/frota/status")
-            client.app.dependency_overrides.pop(get_db, None)
-
         assert r.status_code == 200
-
-    def test_status_frota_retorna_lista(self, client):
-        from bd.database import get_db
-
-        mock_result = MagicMock()
-        mock_result.mappings.return_value.all.return_value = []
-
-        async def _fake_db_com_execute():
-            sess = AsyncMock()
-            sess.commit   = AsyncMock()
-            sess.rollback = AsyncMock()
-            sess.close    = AsyncMock()
-            sess.execute  = AsyncMock(return_value=mock_result)
-            yield sess
-
-        with patch("server.routers.frota.DroneRepository") as DR, \
-             patch("server.routers.frota.TelemetriaRepository") as TR:
-            DR.return_value.listar        = AsyncMock(return_value=[_drone("DP-01")])
-            TR.return_value.buscar_ultima = AsyncMock(return_value=None)
-            client.app.dependency_overrides[get_db] = _fake_db_com_execute
-            data = client.get("/api/v1/frota/status").json()
-            client.app.dependency_overrides.pop(get_db, None)
-
-        assert isinstance(data, list) or "drones" in data
+        dados = r.json()
+        assert len(dados["drones"]) == 2
+        assert dados["resumo"]["aguardando"] == 1 and dados["resumo"]["em_voo"] == 1
 
     def test_ranking_bateria_retorna_200(self, client):
         with patch("server.routers.frota.DroneRepository") as DR:
@@ -505,36 +461,19 @@ class TestFrota:
     def test_alerta_bateria_retorna_200(self, client):
         with patch("server.routers.frota.DroneRepository") as DR, \
              patch("server.routers.frota.TelemetriaRepository") as TR:
-            DR.return_value.listar        = AsyncMock(return_value=[_drone("DP-01", bateria=0.15)])
-            TR.return_value.buscar_ultima = AsyncMock(return_value=None)
+            DR.return_value.listar = AsyncMock(return_value=[_drone("DP-01", bateria=0.15)])
+            TR.return_value.buscar_ultimas_por_drones = AsyncMock(return_value={})
             r = client.get("/api/v1/frota/alerta-bateria")
         assert r.status_code == 200
 
     def test_resumo_drone_retorna_200(self, client):
-        # resumo_drone faz db.execute(text(...)) para buscar dist_total e total_missoes.
-        from bd.database import get_db
-
-        row = MagicMock()
-        row.__getitem__ = lambda _obj, key: 12.5 if key == "dist_total" else 3
-        mock_result = MagicMock()
-        mock_result.mappings.return_value.fetchone.return_value = row
-
-        async def _fake_db_com_execute():
-            sess = AsyncMock()
-            sess.commit   = AsyncMock()
-            sess.rollback = AsyncMock()
-            sess.close    = AsyncMock()
-            sess.execute  = AsyncMock(return_value=mock_result)
-            yield sess
-
         with patch("server.routers.frota.DroneRepository") as DR, \
+             patch("server.routers.frota.HistoricoRepository") as HR, \
              patch("server.routers.frota.TelemetriaRepository") as TR:
-            DR.return_value.buscar_por_id = AsyncMock(return_value=_drone("DP-01"))
-            TR.return_value.historico     = AsyncMock(return_value=[_telem()])
-            client.app.dependency_overrides[get_db] = _fake_db_com_execute
+            DR.return_value.buscar_por_id    = AsyncMock(return_value=_drone("DP-01"))
+            HR.return_value.totais_por_drone = AsyncMock(return_value={"entregas": 3, "distancia_km": 12.5})
+            TR.return_value.historico        = AsyncMock(return_value=[_telem()])
             r = client.get("/api/v1/frota/DP-01/resumo")
-            client.app.dependency_overrides.pop(get_db, None)
-
         assert r.status_code == 200
 
     def test_resumo_drone_inexistente_retorna_404(self, client):
@@ -545,7 +484,9 @@ class TestFrota:
 
     def test_retornar_drone_retorna_200(self, client):
         with patch("server.routers.frota.DroneRepository") as DR, \
+             patch("server.routers.frota.RotaRepository") as RR, \
              patch("server.routers.frota.manager") as WS:
+            RR.return_value.buscar_ativa_por_drone = AsyncMock(return_value=None)
             DR.return_value.buscar_por_id = AsyncMock(return_value=_drone("DP-01", "em_voo"))
             DR.return_value.atualizar     = AsyncMock()
             WS.broadcast_alerta           = AsyncMock()
@@ -610,7 +551,7 @@ class TestLogs:
             })
         assert r.status_code == 201
 
-    # CORREÇÃO: LogCreateBody.nivel é str livre sem validação Pydantic.
+    # LogCreateBody.nivel é str livre sem validação Pydantic.
     # "VERBOSE" não é rejeitado pelo schema — retorna 201 (não 422).
     def test_registrar_log_nivel_invalido_retorna_422(self, client):
         with patch("server.routers.logs.LogRepository") as LR:
@@ -624,7 +565,7 @@ class TestLogs:
         r = client.post("/api/v1/logs/", json={"nivel": "INFO", "categoria": "SISTEMA"})
         assert r.status_code == 422
 
-    # CORREÇÃO: trilha_pedido chama PedidoRepository.buscar_por_id ANTES de RastreabilidadeRepository.
+    # trilha_pedido chama PedidoRepository.buscar_por_id ANTES de RastreabilidadeRepository.
     # O mock de PedidoRepository é obrigatório para que o endpoint não retorne 404.
     def test_trilha_pedido_retorna_200(self, client):
         # O router acessa pedido.criado_em.isoformat() e pedido.entregue_em.
@@ -643,8 +584,8 @@ class TestLogs:
              patch("server.routers.logs.RastreabilidadeRepository") as RR:
             PR.return_value.buscar_por_id = AsyncMock(return_value=_pedido(1))
             RR.return_value.trilha_pedido = AsyncMock(return_value=[
-                _rastr(pedido_id=1, status_de="pendente",  status_para="em_rota"),
-                _rastr(pedido_id=1, status_de="em_rota",   status_para="entregue"),
+                _rastr(pedido_id=1, status_de="pendente",  status_para="calculado"),
+                _rastr(pedido_id=1, status_de="calculado",   status_para="entregue"),
             ])
             client.app.dependency_overrides[get_db] = _fake_db_simples
             r = client.get("/api/v1/logs/pedidos/1/trilha")
@@ -652,7 +593,7 @@ class TestLogs:
 
         assert r.status_code == 200
 
-    # CORREÇÃO: mesma correção — PedidoRepository.buscar_por_id mockado com pedido existente
+    # mesma correção — PedidoRepository.buscar_por_id mockado com pedido existente
     def test_trilha_pedido_sem_registros_retorna_200(self, client):
         with patch("server.routers.logs.PedidoRepository") as PR, \
              patch("server.routers.logs.RastreabilidadeRepository") as RR:
@@ -664,7 +605,7 @@ class TestLogs:
     def test_posicao_entrega_retorna_200(self, client):
         with patch("server.routers.logs.RastreabilidadeRepository") as RR:
             RR.return_value.trilha_pedido = AsyncMock(return_value=[
-                _rastr(status_de="em_rota", status_para="entregue"),
+                _rastr(status_de="calculado", status_para="entregue"),
             ])
             r = client.get("/api/v1/logs/pedidos/1/posicao")
         assert r.status_code == 200
@@ -896,14 +837,6 @@ class TestValidacaoSchemas:
 
     def test_drone_bateria_acima_de_1_rejeitada(self, client):
         r = client.patch("/api/v1/drones/DP-01/bateria", json={"bateria_pct": 1.1})
-        assert r.status_code == 422
-
-    def test_telemetria_altitude_negativa_aceita(self, client):
-        r = client.post("/api/v1/telemetria/", json={
-            "drone_id": "DP-01", "latitude": -19.93, "longitude": -43.95,
-            "altitude_m": -5.0, "velocidade_ms": 0.0,
-            "bateria_pct": 0.75, "vento_ms": 0.0, "status": "em_voo",
-        })
         assert r.status_code == 422
 
     def test_telemetria_direcao_vento_invalida_rejeitada(self, client):

@@ -2,9 +2,9 @@
 # server/websocket/router_ws.py
 # Endpoints WebSocket de telemetria e alertas em tempo real
 #
-# Autenticação: todos os canais exigem query param `token`.
-# Defina WS_TOKEN no .env. Se não definido, o servidor loga aviso mas
-# aceita conexões (modo desenvolvimento).
+# Autenticação: todos os canais exigem o query param `token`, com o valor de
+# REST_ADMIN_TOKEN. Sem essa variável no .env, o servidor avisa no log e aceita
+# qualquer conexão (modo desenvolvimento).
 #
 # Rotas:
 #   WS  /ws/telemetria              → stream de todos os drones
@@ -16,19 +16,17 @@
 # =============================================================================
 
 import logging
-import os
 import hmac
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException, Request, status
 
-from config.settings import WS_INFO_REQUIRE_AUTH
+from config.settings import REST_ADMIN_TOKEN, WS_INFO_REQUIRE_AUTH
 from server.websocket.connection_manager import manager
 
 log    = logging.getLogger("ws.router")
 router = APIRouter()
 
-# Token lido do ambiente. Se vazio, autenticação é desabilitada com aviso.
-_WS_TOKEN = os.getenv("REST_ADMIN_TOKEN", "")
+_WS_TOKEN = REST_ADMIN_TOKEN
 
 
 def _autenticar(websocket: WebSocket) -> bool:
@@ -36,15 +34,15 @@ def _autenticar(websocket: WebSocket) -> bool:
     Verifica o token de autenticação enviado como query param.
 
     O cliente deve conectar com:
-      ws://host/ws/telemetria?token=<WS_TOKEN>
+      ws://host/ws/telemetria?token=<REST_ADMIN_TOKEN>
 
-    Se WS_TOKEN não estiver definido no .env, a autenticação é desabilitada
+    Se REST_ADMIN_TOKEN não estiver definido no .env, a autenticação é desabilitada
     e um aviso é emitido nos logs — adequado apenas para desenvolvimento local.
     """
     if not _WS_TOKEN:
         log.warning(
-            "WS_TOKEN não definido em .env — WebSocket sem autenticação. "
-            "Defina WS_TOKEN=<segredo> para habilitar em produção."
+            "REST_ADMIN_TOKEN não definido no .env — WebSocket sem autenticação. "
+            "Defina REST_ADMIN_TOKEN=<segredo> para habilitar em produção."
         )
         return True
 
@@ -53,18 +51,13 @@ def _autenticar(websocket: WebSocket) -> bool:
 
 
 def _autenticar_http(request: Request) -> bool:
-    if "PYTEST_CURRENT_TEST" in os.environ and not getattr(
-        request.app.state, "force_ws_info_auth_for_tests", False
-    ):
-        return True
-
     if not WS_INFO_REQUIRE_AUTH:
         return True
 
     if not _WS_TOKEN:
         log.warning(
-            "WS_TOKEN não definido em .env — endpoint /ws/info sem autenticação. "
-            "Defina WS_TOKEN=<segredo> para habilitar em produção."
+            "REST_ADMIN_TOKEN não definido no .env — endpoint /ws/info sem autenticação. "
+            "Defina REST_ADMIN_TOKEN=<segredo> para habilitar em produção."
         )
         return True
 
@@ -196,10 +189,10 @@ async def ws_info(request: Request):
         "total":              manager.total_conexoes(),
         "autenticacao_ativa": bool(_WS_TOKEN),
         "canais_disponiveis": [
-            "ws://host/ws/telemetria?token=<WS_TOKEN>",
-            "ws://host/ws/telemetria/{drone_id}?token=<WS_TOKEN>",
-            "ws://host/ws/alertas?token=<WS_TOKEN>",
-            "ws://host/ws/frota?token=<WS_TOKEN>",
-            "ws://host/ws/pedidos?token=<WS_TOKEN>",
+            "ws://host/ws/telemetria?token=<REST_ADMIN_TOKEN>",
+            "ws://host/ws/telemetria/{drone_id}?token=<REST_ADMIN_TOKEN>",
+            "ws://host/ws/alertas?token=<REST_ADMIN_TOKEN>",
+            "ws://host/ws/frota?token=<REST_ADMIN_TOKEN>",
+            "ws://host/ws/pedidos?token=<REST_ADMIN_TOKEN>",
         ],
     }

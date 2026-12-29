@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/websocket/connection_manager.py
+# server/websocket/connection_manager.py
 # Gerenciador de conexões WebSocket — broadcast de telemetria em tempo real
 #
 # Suporta:
@@ -12,10 +12,11 @@ import logging
 import os
 import sys
 from collections import defaultdict
-from datetime import datetime
 from typing import Dict, List, Mapping, Optional
 
 from fastapi import WebSocket
+
+from server.utils.datetime_utils import utc_now
 
 log = logging.getLogger("ws.manager")
 
@@ -134,7 +135,7 @@ class ConnectionManager:
         if not self._canais[canal]:
             return 0
 
-        payload["_ts"] = datetime.utcnow().isoformat() + "Z"
+        payload = {**payload, "_ts": utc_now().isoformat()}
         self._ultimo[canal] = payload
 
         mortos: List[WebSocket] = []

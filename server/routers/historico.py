@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/routers/historico.py
+# server/routers/historico.py
 # Histórico de entregas e KPIs — /api/v1/historico
 # =============================================================================
 
@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.schemas.schemas import (
-    HistoricoResponse, KpiGeralResponse, KpiFarmaciaResponse, KpiTempoRealResponse
+    HistoricoListResponse, KpiFarmaciaListResponse, KpiGeralResponse, KpiTempoRealResponse,
 )
 from bd.models import Pedido
 from bd.database import get_db
@@ -22,6 +22,7 @@ router = APIRouter()
 
 @router.get(
     "/",
+    response_model=HistoricoListResponse,
     summary="Listar histórico de entregas",
     description="Retorna o registro consolidado de todas as entregas realizadas.",
 )
@@ -60,6 +61,7 @@ async def kpis_gerais(db: AsyncSession = Depends(get_db)):
 
 @router.get(
     "/kpis/farmacias",
+    response_model=KpiFarmaciaListResponse,
     summary="KPIs por farmácia",
     description="Retorna métricas de desempenho por unidade de farmácia.",
 )

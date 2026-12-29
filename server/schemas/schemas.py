@@ -1,16 +1,23 @@
 # =============================================================================
-# servidor/schemas/schemas.py
+# server/schemas/schemas.py
 # Schemas Pydantic para validação de entrada/saída da API
 # =============================================================================
 
 from __future__ import annotations
 from datetime import datetime
-from typing import List, Optional
+from typing import Annotated, List, Optional
 from enum import Enum, IntEnum
 
-from pydantic import BaseModel, Field, field_validator, computed_field
+from pydantic import AfterValidator, BaseModel, Field, field_validator, computed_field
 
-from server.utils.datetime_utils import parse_datetime_utc
+from config.settings import (
+    DRONE_AUTONOMIA_MAX_KM, DRONE_CAPACIDADE_MAX_KG, DRONE_VELOCIDADE_MS,
+)
+from server.utils.datetime_utils import ensure_datetime_utc, parse_datetime_utc
+
+# Toda data sai da API com fuso explícito. Sem ele, o navegador interpreta o
+# horário UTC do banco como local e exibe a hora errada.
+DataHoraUTC = Annotated[datetime, AfterValidator(ensure_datetime_utc)]
 
 
 # =============================================================================
@@ -75,11 +82,11 @@ class FarmaciaCreate(BaseModel):
 
 
 class FarmaciaUpdate(BaseModel):
-    nome:     Optional[str]  = None
+    nome:     Optional[str]  = Field(None, min_length=1, max_length=200)
     cnpj:     Optional[str]  = Field(None, min_length=14, max_length=14, pattern=r"^\d{14}$")
-    endereco: Optional[str]  = None
-    cidade:   Optional[str]  = None
-    uf:       Optional[str]  = None
+    endereco: Optional[str]  = Field(None, max_length=300)
+    cidade:   Optional[str]  = Field(None, max_length=100)
+    uf:       Optional[str]  = Field(None, max_length=2)
     ativa:    Optional[bool] = None
     deposito: Optional[bool] = None
 
@@ -95,7 +102,7 @@ class FarmaciaResponse(BaseModel):
     uf:        str
     deposito:  bool
     ativa:     bool
-    criada_em: Optional[datetime] = None
+    criada_em: Optional[DataHoraUTC] = None
 
     model_config = {"from_attributes": True}
 
@@ -112,9 +119,9 @@ class FarmaciaListResponse(BaseModel):
 class DroneCreate(BaseModel):
     id:                str   = Field(..., max_length=20)
     nome:              str   = Field(..., max_length=100)
-    capacidade_max_kg: float = Field(2.0, gt=0)
-    autonomia_max_km:  float = Field(10.0, gt=0)
-    velocidade_ms:     float = Field(10.0, gt=0)
+    capacidade_max_kg: float = Field(DRONE_CAPACIDADE_MAX_KG, gt=0)
+    autonomia_max_km:  float = Field(DRONE_AUTONOMIA_MAX_KM, gt=0)
+    velocidade_ms:     float = Field(DRONE_VELOCIDADE_MS, gt=0)
 
     model_config = {
         "json_schema_extra": {
@@ -129,8 +136,8 @@ class DroneCreate(BaseModel):
 class DroneUpdate(BaseModel):
     status:          Optional[StatusDroneEnum]   = None
     bateria_pct:     Optional[float] = Field(None, ge=0.0, le=1.0)
-    latitude_atual:  Optional[float] = None
-    longitude_atual: Optional[float] = None
+    latitude_atual:  Optional[float] = Field(None, ge=-90,  le=90)
+    longitude_atual: Optional[float] = Field(None, ge=-180, le=180)
 
 
 class DroneResponse(BaseModel):
@@ -144,9 +151,14 @@ class DroneResponse(BaseModel):
     latitude_atual:     Optional[float]
     longitude_atual:    Optional[float]
     missoes_realizadas: int
-    cadastrado_em:      datetime
+    cadastrado_em:      Optional[DataHoraUTC] = None
 
     model_config = {"from_attributes": True}
+
+
+class DroneListResponse(BaseModel):
+    total:  int
+    drones: List[DroneResponse]
 
 
 # =============================================================================
@@ -155,7 +167,7 @@ class DroneResponse(BaseModel):
 
 class PedidoCreate(BaseModel):
     coordenada:  CoordenadaSchema
-    peso_kg:     float          = Field(..., gt=0, le=2.0)
+    peso_kg:     float          = Field(..., gt=0, le=DRONE_CAPACIDADE_MAX_KG)
     prioridade:  PrioridadeEnum = Field(PrioridadeEnum.NORMAL)
     descricao:   str            = Field("", max_length=500)
     farmacia_id: int            = Field(..., description="ID da farmácia de origem")
@@ -206,11 +218,11 @@ class PedidoResponse(BaseModel):
     farmacia_id: int
     rota_id:     Optional[int]
     status:      str
-    janela_fim:  Optional[datetime]
-    criado_em:   datetime
-    entregue_em: Optional[datetime]
-    despachado_em: Optional[datetime] = None
-    estimativa_entrega_em: Optional[datetime] = None
+    janela_fim:  Optional[DataHoraUTC]
+    criado_em:   DataHoraUTC
+    entregue_em: Optional[DataHoraUTC]
+    despachado_em: Optional[DataHoraUTC] = None
+    estimativa_entrega_em: Optional[DataHoraUTC] = None
 
     @computed_field
     @property
@@ -233,7 +245,7 @@ class PosicaoAtualResponse(BaseModel):
     latitude: Optional[float] = None
     longitude: Optional[float] = None
     altitude_m: Optional[float] = None
-    atualizado_em: Optional[datetime] = None
+    atualizado_em: Optional[DataHoraUTC] = None
 
 
 class DestinoPedidoResponse(BaseModel):
@@ -245,7 +257,7 @@ class PedidoResumoTrackingResponse(BaseModel):
     prioridade: int
     descricao: Optional[str] = None
     farmacia_id: int
-    janela_fim: Optional[datetime] = None
+    janela_fim: Optional[DataHoraUTC] = None
 
 
 class PedidoAtivoResponse(BaseModel):
@@ -253,7 +265,8 @@ class PedidoAtivoResponse(BaseModel):
     rota_id: Optional[int] = None
     drone_id: Optional[str] = None
     status: str
-    estimativa_entrega_em: Optional[datetime] = None
+    despachado_em: Optional[DataHoraUTC] = None
+    estimativa_entrega_em: Optional[DataHoraUTC] = None
     tempo_decorrido_seg: Optional[int] = None
     tempo_restante_seg: Optional[int] = None
     posicao_atual: PosicaoAtualResponse
@@ -299,10 +312,51 @@ class RotaResponse(BaseModel):
     viavel:       bool
     geracoes_ga:  int
     status:       str
-    criada_em:    datetime
-    concluida_em: Optional[datetime] = None
+    criada_em:    DataHoraUTC
+    concluida_em: Optional[DataHoraUTC] = None
+    velocidade_simulacao: Optional[float] = Field(
+        None, description="Aceleração do voo simulado; nulo se a rota não foi simulada"
+    )
 
-    model_config = {"from_attributes": True}
+    @classmethod
+    def de_orm(cls, rota) -> "RotaResponse":
+        """Converte a linha da tabela `rotas`, cujos waypoints são JSON."""
+        return cls(
+            id=rota.id,
+            drone_id=rota.drone_id,
+            pedido_ids=rota.pedido_ids or [],
+            waypoints=[
+                WaypointResponse(
+                    seq=wp.get("seq", i),
+                    latitude=wp.get("latitude", 0.0),
+                    longitude=wp.get("longitude", 0.0),
+                    altitude=wp.get("altitude", 0.0),
+                    label=wp.get("label", ""),
+                )
+                for i, wp in enumerate(rota.waypoints_json or [])
+            ],
+            distancia_km=rota.distancia_km,
+            tempo_min=rota.tempo_min,
+            energia_wh=rota.energia_wh,
+            carga_kg=rota.carga_kg,
+            custo=rota.custo,
+            viavel=rota.viavel,
+            geracoes_ga=rota.geracoes_ga,
+            status=rota.status,
+            criada_em=rota.criada_em,
+            concluida_em=rota.concluida_em,
+            velocidade_simulacao=getattr(rota, "velocidade_simulacao", None),
+        )
+
+
+class RotaListResponse(BaseModel):
+    total: int
+    rotas: List[RotaResponse]
+
+
+class PedidoNaoAtendido(BaseModel):
+    pedido_id: int
+    motivo:    str
 
 
 class RoteirizarResponse(BaseModel):
@@ -313,7 +367,21 @@ class RoteirizarResponse(BaseModel):
     tempo_total_min:    float
     energia_total_wh:   float
     mensagem:           str
-    calculado_em:       datetime
+    pedidos_nao_atendidos: List[PedidoNaoAtendido] = Field(default_factory=list)
+    calculado_em:       DataHoraUTC
+
+
+class VelocidadeSimulacaoRequest(BaseModel):
+    velocidade_simulacao: float = Field(
+        ..., ge=1, le=100, description="1 = tempo real; 10 = dez vezes mais rápido"
+    )
+
+
+class RotaDespacharRequest(BaseModel):
+    velocidade_simulacao: Optional[float] = Field(
+        None, ge=1, le=100,
+        description="1 = tempo real; 10 = dez vezes mais rápido. Omitido: padrão do servidor.",
+    )
 
 
 class RotaAbortarRequest(BaseModel):
@@ -326,16 +394,15 @@ class RotaAbortarRequest(BaseModel):
 
 class TelemetriaCreate(BaseModel):
     drone_id:      str
-    latitude:      float
-    longitude:     float
-    altitude_m:    float = Field(0.0, ge=0)
+    latitude:      float = Field(..., ge=-90,  le=90)
+    longitude:     float = Field(..., ge=-180, le=180)
+    altitude_m:    float = Field(0.0, description="Altitude relativa ao depósito (m)")
     velocidade_ms: float = Field(0.0, ge=0)
     direcao:       Optional[float] = Field(None, ge=0.0, le=360.0)
     bateria_pct:   float = Field(..., ge=0.0, le=1.0)
     vento_ms:      float = Field(0.0, ge=0.0)
     direcao_vento: float = Field(0.0, ge=0.0, le=360.0)
-    status:        str   = "em_voo"
-    timestamp:     Optional[datetime] = None
+    status:        StatusDroneEnum = StatusDroneEnum.EM_VOO
 
     model_config = {
         "json_schema_extra": {
@@ -358,10 +425,17 @@ class TelemetriaResponse(BaseModel):
     bateria_pct:   float
     vento_ms:      float
     direcao_vento: float
+    direcao:       Optional[float] = None
     status:        str
-    criado_em:     datetime
+    criado_em:     DataHoraUTC
 
     model_config = {"from_attributes": True}
+
+
+class TelemetriaListResponse(BaseModel):
+    drone_id:  str
+    total:     int
+    registros: List[TelemetriaResponse]
 
 
 # =============================================================================
@@ -379,7 +453,7 @@ class ClimaResponse(BaseModel):
     descricao:          str
     visibilidade_m:     int
     operacional:        bool
-    consultado_em:      datetime
+    consultado_em:      DataHoraUTC
 
 
 # =============================================================================
@@ -397,9 +471,14 @@ class HistoricoResponse(BaseModel):
     distancia_km:      float
     tempo_real_min:    Optional[float]
     entregue_no_prazo: bool
-    criado_em:         datetime
+    criado_em:         DataHoraUTC
 
     model_config = {"from_attributes": True}
+
+
+class HistoricoListResponse(BaseModel):
+    total:     int
+    historico: List[HistoricoResponse]
 
 
 class KpiGeralResponse(BaseModel):
@@ -421,6 +500,11 @@ class KpiFarmaciaResponse(BaseModel):
     tempo_medio_min:    Optional[float]
     distancia_media_km: Optional[float]
     peso_total_kg:      Optional[float]
+
+
+class KpiFarmaciaListResponse(BaseModel):
+    total:     int
+    farmacias: List[KpiFarmaciaResponse]
 
 
 class KpiTempoRealResponse(BaseModel):

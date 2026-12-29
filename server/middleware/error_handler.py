@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/middleware/error_handler.py
+# server/middleware/error_handler.py
 # Middleware de tratamento global de erros — captura exceções não tratadas
 # e retorna JSON estruturado em vez de traceback HTML
 # =============================================================================

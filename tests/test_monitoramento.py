@@ -41,23 +41,9 @@ def _telemetria():
         latitude=-19.9205,
         longitude=-43.9445,
         velocidade_ms=15.5,
-        direcao_vento=120.0,
+        direcao=120.0,
+        direcao_vento=300.0,
     )
-
-
-def test_calcular_eta_segundos_retorna_estimativa_em_segundos():
-    from server.services.monitoramento import calcular_eta_segundos
-
-    eta = calcular_eta_segundos(
-        latitude_atual=0.0,
-        longitude_atual=0.0,
-        destino_latitude=0.001,
-        destino_longitude=0.0,
-        velocidade_ms=10.0,
-    )
-
-    assert eta is not None
-    assert 10 <= eta <= 12
 
 
 @pytest.mark.asyncio
@@ -75,9 +61,7 @@ async def test_listar_snapshot_monitoramento_resolve_pedido_principal_por_drone(
          patch("server.services.monitoramento.PedidoRepository") as pedido_repo, \
          patch("server.services.monitoramento.DroneRepository") as drone_repo, \
          patch("server.services.monitoramento.TelemetriaRepository") as telemetria_repo:
-        rota_repo.return_value.listar_por_status = AsyncMock(
-            side_effect=[[rota], []]
-        )
+        rota_repo.return_value.listar_por_status = AsyncMock(return_value=[rota])
         pedido_repo.return_value.buscar_por_ids = AsyncMock(
             return_value=[pedido_despachado, pedido_em_voo]
         )
@@ -95,5 +79,5 @@ async def test_listar_snapshot_monitoramento_resolve_pedido_principal_por_drone(
     assert item["status_missao"] == "em_voo"
     assert item["posicao"]["lat"] == telemetria.latitude
     assert item["vetor"]["velocidade_ms"] == telemetria.velocidade_ms
-    assert item["vetor"]["direcao"] == telemetria.direcao_vento
+    assert item["vetor"]["direcao"] == telemetria.direcao
     assert item["eta_segundos"] is not None

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from config.settings import (
     PRIORIDADE_NORMAL, PRIORIDADE_URGENTE, PRIORIDADE_REABASTEC,
-    PRIORIDADE_JANELA_H
+    PRIORIDADE_JANELA_H, DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE,
 )
 from server.utils.datetime_utils import ensure_datetime_utc, utc_now
 
@@ -19,6 +19,11 @@ class Coordenada:
     """Par de coordenadas geográficas (graus decimais)."""
     latitude: float
     longitude: float
+
+    @classmethod
+    def deposito_padrao(cls) -> "Coordenada":
+        """Depósito de settings.py, para uso sem banco (testes e scripts)."""
+        return cls(DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE)
 
     def __repr__(self) -> str:
         return f"({self.latitude:.6f}, {self.longitude:.6f})"

@@ -64,9 +64,9 @@ O transporte terrestre continua sendo a melhor opção em zonas de exclusão aé
 
 1. **Pedido:** é registrado com localização, peso, prioridade e janela de entrega.
 2. **Condições de voo:** o sistema consulta vento e visibilidade. Também consulta o relevo para definir a altitude da missão.
-3. **Roteirização:** os pedidos são agrupados em voos viáveis, e a ordem das entregas é otimizada.
+3. **Roteirização:** os pedidos são agrupados em voos viáveis, e a ordem das entregas é otimizada. Pedidos que o drone não consegue atender continuam pendentes, com o motivo informado na resposta.
 4. **Despacho:** a rota é atribuída a um drone, e seus pedidos avançam de estado.
-5. **Acompanhamento:** a telemetria atualiza posição, bateria e progresso, e é distribuída por WebSocket.
+5. **Acompanhamento:** a telemetria atualiza posição, bateria e previsão de chegada, e é distribuída por WebSocket. O estado `em_voo` indica o destino atual do drone, um pedido por vez.
 6. **Histórico:** cada entrega concluída alimenta os indicadores de desempenho e a trilha de rastreabilidade.
 
 O ciclo de vida do pedido segue uma máquina de estados explícita. O diagrama mostra as transições principais:
@@ -122,7 +122,7 @@ $$C = 0{,}35\,\hat{T} + 0{,}25\,\hat{E} + 0{,}20\,\hat{D} + 0{,}20\,\hat{P}$$
 
 $\hat{T}$ é o tempo, $\hat{E}$ a energia, $\hat{D}$ a distância e $\hat{P}$ a penalidade por atraso. A energia cresce com a carga e com o vento acima de 5 m/s. O atraso é ponderado pela prioridade do pedido.
 
-**Restrições.** Uma rota só é viável se respeitar a capacidade de carga, a autonomia ajustada ao vento, o prazo dos pedidos urgentes e o limite operacional de vento de 12 m/s.
+**Restrições.** Uma rota só é viável se respeitar a capacidade de carga, a autonomia ajustada ao vento, o prazo dos pedidos urgentes e o limite operacional de vento de 12 m/s. O prazo é a única restrição flexível: um urgente que já não chegaria a tempo ainda é entregue, em uma rota marcada como inviável.
 
 | Prioridade | Janela de referência | Peso do atraso |
 |---|---:|---:|
@@ -181,6 +181,18 @@ docker compose up -d --build             # banco, API e frontend
 
 Na subida, o serviço `seed` carrega farmácias, drones, pedidos e a rota do experimento. As fontes e os campos estimados estão descritos em `docker/db/seed.sql`.
 
+Após o despacho, o voo é simulado. A velocidade da simulação, de 1x (tempo real) a 100x, é escolhida na tela de monitoramento e pode ser alterada durante o voo, sem distorcer os tempos registrados. Pela API, use o campo `velocidade_simulacao` no despacho; sem ele, vale `SIMULACAO_TEMPO_MULTIPLICADOR` (padrão: 1). Se a API reiniciar, as missões em andamento são retomadas.
+
+### Testes
+
+```bash
+docker compose -p dronepharm-test -f docker-compose.test.yml up --build --exit-code-from tests
+```
+
+A suíte inclui testes de integração sobre um PostgreSQL descartável. Fora do Docker, `pytest` executa os demais; a integração só roda com `TESTE_PG_HOST` definido, pois **apaga** as tabelas do banco `dronepharm_test`.
+
+### Outros comandos
+
 `docker compose down` para os serviços e preserva os dados; `docker compose down -v` **apaga o banco**.
 
 O proxy do dashboard autentica as chamadas com o token de administração. Por isso, as portas são publicadas apenas em `127.0.0.1`.
@@ -217,7 +229,7 @@ O proxy do dashboard autentica as chamadas com o token de administração. Por i
 
 **Tolerância a falhas externas.** Clima e elevação usam cache de 5 minutos e 24 horas, respectivamente. Sem dados de elevação, a missão adota uma altitude padrão. Sem dados de clima, o cálculo assume vento zero, e as condições precisam ser verificadas por outro meio antes do voo.
 
-**Simulador no mesmo fluxo da telemetria real.** Os dados simulados passam pelo mesmo processamento dos dados enviados por um drone. Isso permite validar o sistema de ponta a ponta sem hardware.
+**Simulador no mesmo fluxo da telemetria real.** Os dados simulados passam pelo mesmo processamento dos dados enviados por um drone, e o voo usa o mesmo modelo de tempo da otimização. Isso permite validar o sistema de ponta a ponta sem hardware.
 
 **WebSocket em memória.** Dispensa um *broker* de mensagens e simplifica a operação, mas limita o serviço a um único processo. A aplicação verifica essa condição ao iniciar e recusa configurações com vários *workers*.
 
@@ -228,6 +240,8 @@ O proxy do dashboard autentica as chamadas com o token de administração. Por i
 - Os resultados vêm de simulação e ainda não foram validados em voos reais.
 - O experimento cobre um único depósito e 20 pedidos.
 - Os módulos de MAVLink e de monitoramento embarcado ainda não estão integrados ao fluxo da API.
+- A reserva de bateria de 20% gera alertas, mas não é descontada da autonomia no planejamento, como no modelo do artigo.
+- A altitude de voo considera o relevo do depósito e dos pontos de entrega, e não o do trajeto entre eles.
 - O replanejamento automático de rotas durante o voo ainda não está implementado.
 - A operação real depende de regulamentação do espaço aéreo e de infraestrutura de recarga.
 

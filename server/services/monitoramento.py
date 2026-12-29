@@ -1,43 +1,24 @@
+# =============================================================================
+# server/services/monitoramento.py
+# Snapshot das missões em andamento, para a carga inicial do mapa
+# =============================================================================
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from algorithms.distancia import haversine
 from bd.repositories.drone_repo import DroneRepository
 from bd.repositories.pedido_repo import PedidoRepository
 from bd.repositories.rota_repo import RotaRepository
 from bd.repositories.telemetria_repo import TelemetriaRepository
 from domain.pedido_estado import StatusPedido
-from models.pedido import Coordenada
+from server.services.eta import eta_direto_s
 
 STATUS_PEDIDOS_MONITORAMENTO: Sequence[str] = (
     StatusPedido.DESPACHADO,
     StatusPedido.EM_VOO,
 )
-STATUS_ROTAS_MONITORAMENTO: Sequence[str] = ("calculada", "em_execucao")
-
-
-def calcular_eta_segundos(
-    *,
-    latitude_atual: Optional[float],
-    longitude_atual: Optional[float],
-    destino_latitude: float,
-    destino_longitude: float,
-    velocidade_ms: Optional[float],
-) -> Optional[int]:
-    if latitude_atual is None or longitude_atual is None:
-        return None
-    if velocidade_ms is None or velocidade_ms <= 0:
-        return None
-
-    distancia_km = haversine(
-        Coordenada(latitude_atual, longitude_atual),
-        Coordenada(destino_latitude, destino_longitude),
-    )
-    distancia_m = distancia_km * 1000.0
-    return max(0, int(distancia_m / velocidade_ms))
 
 
 def montar_payload_monitoramento(
@@ -85,16 +66,7 @@ async def listar_snapshot_monitoramento(db: AsyncSession) -> List[Dict[str, Any]
     drone_repo = DroneRepository(db)
     telemetria_repo = TelemetriaRepository(db)
 
-    rotas: List[Any] = []
-    for status in STATUS_ROTAS_MONITORAMENTO:
-        rotas.extend(await rota_repo.listar_por_status(status))
-
-    rotas_por_id: Dict[int, Any] = {}
-    for rota in rotas:
-        if rota.id not in rotas_por_id:
-            rotas_por_id[rota.id] = rota
-
-    rotas_ativas = list(rotas_por_id.values())
+    rotas_ativas = await rota_repo.listar_por_status("em_execucao")
     if not rotas_ativas:
         return []
 
@@ -143,13 +115,7 @@ async def listar_snapshot_monitoramento(db: AsyncSession) -> List[Dict[str, Any]
             telemetria.velocidade_ms if telemetria is not None
             else getattr(drone, "velocidade_ms", None)
         )
-        direcao = (
-            getattr(telemetria, "direcao", None)
-            if telemetria is not None
-            else None
-        )
-        if direcao is None and telemetria is not None:
-            direcao = getattr(telemetria, "direcao_vento", None)
+        direcao = telemetria.direcao if telemetria is not None else None
 
         snapshot.append(
             montar_payload_monitoramento(
@@ -160,12 +126,8 @@ async def listar_snapshot_monitoramento(db: AsyncSession) -> List[Dict[str, Any]
                 velocidade_ms=velocidade_ms,
                 direcao=direcao,
                 status_missao=pedido.status,
-                eta_segundos=calcular_eta_segundos(
-                    latitude_atual=latitude,
-                    longitude_atual=longitude,
-                    destino_latitude=pedido.latitude,
-                    destino_longitude=pedido.longitude,
-                    velocidade_ms=velocidade_ms,
+                eta_segundos=eta_direto_s(
+                    latitude, longitude, pedido.latitude, pedido.longitude, velocidade_ms
                 ),
             )
         )

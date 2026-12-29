@@ -4,21 +4,22 @@
 # =============================================================================
 
 import logging
-from typing import List, Optional
-from datetime import datetime
 
 from fastapi import APIRouter, HTTPException, Query, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text
 
 from bd.database import get_db
-from bd.models import Telemetria
 from bd.repositories.drone_repo import DroneRepository
 from bd.repositories.telemetria_repo import TelemetriaRepository
 from bd.repositories.historico_repo import HistoricoRepository
-from config.settings import DRONE_BATERIA_MINIMA
+from bd.repositories.rota_repo import RotaRepository
+from config.settings import DRONE_BATERIA_MINIMA, DRONE_CONSUMO_BASE_WH_KM
+from server.schemas.schemas import StatusDroneEnum
 from server.websocket.connection_manager import manager
 from server.security.rest_auth import require_rest_admin
+from server.services import missao
+from server.services.simulacao_voo import cancelar_simulacao_rota, iniciar_retorno_em_background
+from server.utils.datetime_utils import iso_utc
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -43,21 +44,7 @@ async def status_frota(db: AsyncSession = Depends(get_db)):
     if not drones:
         return {"resumo": {}, "drones": []}
 
-    # Busca a última telemetria de todos os drones em uma única query,
-    # evitando o problema N+1 que ocorria com um SELECT por drone.
-    drone_ids = [d.id for d in drones]
-    result = await db.execute(
-        select(
-            Telemetria.drone_id,
-            Telemetria.latitude,
-            Telemetria.longitude,
-            Telemetria.criado_em,
-        )
-        .where(Telemetria.drone_id.in_(drone_ids))
-        .distinct(Telemetria.drone_id)
-        .order_by(Telemetria.drone_id, Telemetria.criado_em.desc())
-    )
-    ultimas = {row["drone_id"]: row for row in result.mappings().all()}
+    ultimas = await TelemetriaRepository(db).buscar_ultimas_por_drones([d.id for d in drones])
 
     frota = []
     for d in drones:
@@ -73,15 +60,15 @@ async def status_frota(db: AsyncSession = Depends(get_db)):
             "latitude_atual":     d.latitude_atual,
             "longitude_atual":    d.longitude_atual,
             "alerta_bateria":     d.bateria_pct <= DRONE_BATERIA_MINIMA,
-            "ultima_telem_em":    ultima["criado_em"].isoformat() if ultima else None,
+            "ultima_telem_em":    iso_utc(ultima.criado_em) if ultima else None,
         })
 
     resumo = {
         "total":          len(drones),
-        "aguardando":     sum(1 for d in drones if d.status == "aguardando"),
-        "em_voo":         sum(1 for d in drones if d.status == "em_voo"),
-        "carregando":     sum(1 for d in drones if d.status == "carregando"),
-        "manutencao":     sum(1 for d in drones if d.status == "manutencao"),
+        **{
+            s.value: sum(1 for d in drones if d.status == s.value)
+            for s in StatusDroneEnum
+        },
         "alerta_bateria": sum(1 for d in drones if d.bateria_pct <= DRONE_BATERIA_MINIMA),
     }
 
@@ -143,8 +130,9 @@ async def alerta_bateria(
     criticos = [d for d in drones if d.bateria_pct <= threshold]
 
     resultado = []
+    ultimas = await telem_repo.buscar_ultimas_por_drones([d.id for d in criticos])
     for d in criticos:
-        ultima = await telem_repo.buscar_ultima(d.id)
+        ultima = ultimas.get(d.id)
         resultado.append({
             "id":          d.id,
             "nome":        d.nome,
@@ -152,7 +140,7 @@ async def alerta_bateria(
             "bateria_pct": round(d.bateria_pct * 100, 1),
             "latitude":    ultima.latitude  if ultima else d.latitude_atual,
             "longitude":   ultima.longitude if ultima else d.longitude_atual,
-            "ultima_telem": ultima.criado_em.isoformat() if ultima else None,
+            "ultima_telem": iso_utc(ultima.criado_em) if ultima else None,
             "recomendacao": "RETORNO_IMEDIATO" if d.bateria_pct < 0.10 else "RECARREGAR_EM_BREVE",
         })
 
@@ -185,21 +173,7 @@ async def resumo_drone(drone_id: str, db: AsyncSession = Depends(get_db)):
 
     ultimas_telem = await telem_repo.historico(drone_id, limite=5)
 
-    try:
-        result = await db.execute(
-            text(
-                "SELECT COALESCE(SUM(distancia_km), 0) AS dist_total, "
-                "       COUNT(*) AS total_missoes "
-                "FROM historico_entregas WHERE drone_id = :did"
-            ),
-            {"did": drone_id},
-        )
-        row           = result.mappings().fetchone()
-        dist_total    = float(row["dist_total"])   if row else 0.0
-        total_missoes = int(row["total_missoes"])   if row else 0
-    except Exception:
-        dist_total    = 0.0
-        total_missoes = drone.missoes_realizadas
+    totais = await HistoricoRepository(db).totais_por_drone(drone_id)
 
     return {
         "drone": {
@@ -213,9 +187,9 @@ async def resumo_drone(drone_id: str, db: AsyncSession = Depends(get_db)):
         },
         "historico": {
             "missoes_realizadas":  drone.missoes_realizadas,
-            "total_no_historico":  total_missoes,
-            "distancia_total_km":  round(dist_total, 2),
-            "consumo_estimado_wh": round(dist_total * 15.0, 1),
+            "total_no_historico":  totais["entregas"],
+            "distancia_total_km":  round(totais["distancia_km"], 2),
+            "consumo_estimado_wh": round(totais["distancia_km"] * DRONE_CONSUMO_BASE_WH_KM, 1),
         },
         "ultimas_telemetrias": [
             {
@@ -226,7 +200,7 @@ async def resumo_drone(drone_id: str, db: AsyncSession = Depends(get_db)):
                 "velocidade_ms": t.velocidade_ms,
                 "vento_ms":      t.vento_ms,
                 "status":        t.status,
-                "criado_em":     t.criado_em.isoformat(),
+                "criado_em":     iso_utc(t.criado_em),
             }
             for t in ultimas_telem
         ],
@@ -240,6 +214,10 @@ async def resumo_drone(drone_id: str, db: AsyncSession = Depends(get_db)):
 @router.post(
     "/{drone_id}/retornar",
     summary="Acionar retorno de emergência",
+    description=(
+        "Chama o drone de volta ao depósito. Se ele estiver em missão, a rota é "
+        "abortada e os pedidos ainda não entregues voltam à fila."
+    ),
 )
 async def acionar_retorno(
     drone_id: str,
@@ -251,7 +229,24 @@ async def acionar_retorno(
     if not drone:
         raise HTTPException(status_code=404, detail=f"Drone '{drone_id}' não encontrado.")
 
-    await drone_repo.atualizar(drone_id, status="retornando")
+    rota = await RotaRepository(db).buscar_ativa_por_drone(drone_id)
+    em_missao = rota is not None and rota.status == "em_execucao"
+    if not em_missao and drone.status not in ("em_voo", "emergencia"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Drone '{drone_id}' está '{drone.status}' e não está em voo.",
+        )
+
+    pedidos_liberados = []
+    if em_missao:
+        await cancelar_simulacao_rota(rota.id)
+        resultado = await missao.abortar_rota(db, rota.id, "retorno de emergência")
+        pedidos_liberados = resultado["pedidos_liberados"]
+    else:
+        await drone_repo.atualizar(drone_id, status="retornando")
+    await db.commit()
+    iniciar_retorno_em_background(drone_id)
+
     await manager.broadcast_alerta(
         tipo="RETORNO_ACIONADO",
         drone_id=drone_id,
@@ -263,6 +258,8 @@ async def acionar_retorno(
     return {
         "drone_id": drone_id,
         "status":   "retornando",
+        "rota_abortada": rota.id if em_missao else None,
+        "pedidos_liberados": pedidos_liberados,
         "mensagem": f"Retorno de emergência acionado para {drone.nome}.",
     }
 
@@ -281,7 +278,7 @@ async def colocar_em_manutencao(
     drone = await drone_repo.buscar_por_id(drone_id)
     if not drone:
         raise HTTPException(status_code=404, detail=f"Drone '{drone_id}' não encontrado.")
-    if drone.status == "em_voo":
+    if drone.status in ("em_voo", "retornando"):
         raise HTTPException(
             status_code=409,
             detail="Não é possível colocar em manutenção um drone em voo. Acione retorno primeiro.",
@@ -312,6 +309,12 @@ async def reativar_drone(
     drone = await drone_repo.buscar_por_id(drone_id)
     if not drone:
         raise HTTPException(status_code=404, detail=f"Drone '{drone_id}' não encontrado.")
+
+    if drone.status == "em_voo":
+        raise HTTPException(
+            status_code=409,
+            detail="Não é possível reativar um drone em voo. Conclua ou aborte a rota primeiro.",
+        )
 
     await drone_repo.atualizar(drone_id, status="aguardando", bateria_pct=bateria_pct)
     log.info(f"Drone {drone_id} reativado. Bateria: {bateria_pct*100:.0f}%")

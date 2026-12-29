@@ -9,8 +9,9 @@
 from __future__ import annotations
 import random
 import logging
-from copy import deepcopy
-from typing import List, Optional, Tuple, Dict, cast
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple, cast
 
 import numpy as np
 
@@ -25,11 +26,19 @@ from config.settings import (
     GA_TAMANHO_TORNEIO,   GA_ELITE_FRAC,
     GA_JANELA_CONVERGENCIA,
 )
+from server.utils.datetime_utils import utc_now
 
 log = logging.getLogger(__name__)
 
 # Tipo: cromossomo = lista de índices de pedidos (1-based)
 Cromossomo = List[int]
+
+
+@dataclass(frozen=True)
+class ResultadoOtimizacao:
+    """Melhor sequência encontrada para uma rota e gerações executadas."""
+    sequencia: Cromossomo
+    geracoes:  int
 
 
 # =============================================================================
@@ -47,8 +56,8 @@ def order_crossover(pai1: Cromossomo, pai2: Cromossomo) -> Tuple[Cromossomo, Cro
     Garante que cada pedido apareça exatamente uma vez no cromossomo.
     """
     n = len(pai1)
-    if n == 0:
-        return [], []
+    if n < 2:
+        return list(pai1), list(pai2)
 
     a, b = sorted(random.sample(range(n), 2))
 
@@ -79,7 +88,7 @@ def selecao_torneio(
     """
     candidatos = random.sample(range(len(populacao)), min(k, len(populacao)))
     vencedor   = max(candidatos, key=lambda idx: fitness[idx])
-    return deepcopy(populacao[vencedor])
+    return list(populacao[vencedor])
 
 
 # =============================================================================
@@ -96,7 +105,7 @@ class AlgoritmoGenetico:
 
     Uso
     ---
-    ga = AlgoritmoGenetico(sequencia_inicial, drone, pedidos, matriz)
+    ga = AlgoritmoGenetico(sequencia_inicial, verificador, pedidos_mapa, matriz)
     melhor_seq, historico = ga.otimizar()
     """
 
@@ -107,6 +116,7 @@ class AlgoritmoGenetico:
         pedidos_mapa:      Dict,
         matriz:            np.ndarray,
         vento_ms: float = 0.0,
+        agora: Optional[datetime] = None,
     ):
         self.seq_inicial   = list(sequencia_inicial)
         self.verificador   = verificador
@@ -114,6 +124,10 @@ class AlgoritmoGenetico:
         self.matriz        = matriz
         self.vento_ms      = vento_ms
         self.n             = len(sequencia_inicial)
+        # Instante fixo: a aptidão não pode mudar enquanto o GA executa, senão o
+        # elitismo compara indivíduos avaliados em momentos diferentes.
+        self.agora         = agora or utc_now()
+        self._aptidoes: Dict[Tuple[int, ...], float] = {}
 
         # Histórico para análise de convergência
         self.historico_fitness: List[float] = []
@@ -164,7 +178,7 @@ class AlgoritmoGenetico:
                 reverse=True
             )
             for elite_idx in indices_ordenados[:elite_n]:
-                nova_pop.append(deepcopy(populacao[elite_idx]))
+                nova_pop.append(list(populacao[elite_idx]))
 
             # Gera o restante da população por seleção + crossover + mutação
             while len(nova_pop) < tam_populacao:
@@ -174,7 +188,7 @@ class AlgoritmoGenetico:
                 if random.random() < prob_crossover:
                     f1, f2 = order_crossover(pai1, pai2)
                 else:
-                    f1, f2 = deepcopy(pai1), deepcopy(pai2)
+                    f1, f2 = pai1, pai2
 
                 f1 = self._aplicar_mutacao(f1, prob_mutacao)
                 f2 = self._aplicar_mutacao(f2, prob_mutacao)
@@ -208,7 +222,7 @@ class AlgoritmoGenetico:
         melhor = populacao[idx_melhor]
 
         log.info(
-            f"GA concluído: {len(self.historico_fitness)} gerações | "
+            f"GA concluído: {self.geracoes_executadas} gerações | "
             f"fitness final={fitness[idx_melhor]:.6f}"
         )
         return melhor, self.historico_fitness
@@ -219,17 +233,23 @@ class AlgoritmoGenetico:
         Função de aptidão: inversamente proporcional ao custo.
         Penalidades são somadas ao custo quando restrições são violadas.
         """
-        carga_kg   = sum(
-            self.pedidos_mapa[gene].peso_kg
-            for gene in cromossomo
-            if gene in self.pedidos_mapa
-        )
-        penalidade = self.verificador.penalidade(cromossomo, self.vento_ms)
-        custo      = calcular_custo(
-            cromossomo, self.matriz, self.pedidos_mapa,
-            carga_kg=carga_kg, vento_ms=self.vento_ms
-        )
-        return 1.0 / (custo + penalidade + 1e-9)
+        chave = tuple(cromossomo)
+        aptidao = self._aptidoes.get(chave)
+        if aptidao is None:
+            verificacao = self.verificador.verificar(cromossomo, self.vento_ms, self.agora)
+            custo = calcular_custo(
+                cromossomo, self.matriz, self.pedidos_mapa,
+                carga_kg=verificacao.carga_total_kg, vento_ms=self.vento_ms,
+                drone=self.verificador.drone, agora=self.agora,
+            )
+            aptidao = 1.0 / (custo + verificacao.penalidade_total + 1e-9)
+            self._aptidoes[chave] = aptidao
+        return aptidao
+
+    @property
+    def geracoes_executadas(self) -> int:
+        """Gerações evoluídas (o histórico inclui também a população inicial)."""
+        return max(0, len(self.historico_fitness) - 1)
 
     def _inicializar_populacao(self, tam: int) -> List[Cromossomo]:
         """
@@ -264,42 +284,31 @@ class AlgoritmoGenetico:
 # ORQUESTRADOR: Otimiza múltiplas rotas independentemente
 # =============================================================================
 
-def otimizar_todas_rotas(
+def otimizar_rotas(
     sequencias:    List[Cromossomo],
     verificador:   Verificador,
     pedidos_mapa:  Dict,
     matriz:        np.ndarray,
     vento_ms:      float = 0.0,
     geracoes:      int   = GA_NUMERO_GERACOES,
-) -> List[Cromossomo]:
+    agora:         Optional[datetime] = None,
+) -> List[ResultadoOtimizacao]:
     """
     Aplica o Algoritmo Genético a cada rota independentemente.
 
-    Parâmetros
-    ----------
-    sequencias   : lista de rotas do Clarke-Wright
-    verificador  : instância do verificador de restrições
-    pedidos_mapa : {idx_matriz -> Pedido}
-    matriz       : matriz de distâncias
-    vento_ms     : velocidade do vento
-    geracoes     : número máximo de gerações por rota
-
-    Retorna
-    -------
-    List[Cromossomo] : rotas otimizadas
+    Rotas com um único pedido já são ótimas e voltam com zero gerações. Pelo
+    elitismo, nenhuma rota devolvida é pior que a recebida do Clarke-Wright.
     """
-    rotas_otimizadas = []
+    resultados: List[ResultadoOtimizacao] = []
 
     for idx_rota, seq in enumerate(sequencias):
-        log.info(f"Otimizando rota {idx_rota + 1}/{len(sequencias)} ({len(seq)} pedidos)...")
-
         if len(seq) <= 1:
-            # Rota com 1 pedido já é ótima
-            rotas_otimizadas.append(seq)
+            resultados.append(ResultadoOtimizacao(list(seq), 0))
             continue
 
-        ga = AlgoritmoGenetico(seq, verificador, pedidos_mapa, matriz, vento_ms)
+        log.info(f"Otimizando rota {idx_rota + 1}/{len(sequencias)} ({len(seq)} pedidos)...")
+        ga = AlgoritmoGenetico(seq, verificador, pedidos_mapa, matriz, vento_ms, agora)
         melhor, _ = ga.otimizar(geracoes=geracoes)
-        rotas_otimizadas.append(melhor)
+        resultados.append(ResultadoOtimizacao(melhor, ga.geracoes_executadas))
 
-    return rotas_otimizadas
+    return resultados

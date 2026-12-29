@@ -6,7 +6,6 @@
 from __future__ import annotations
 import logging
 import time
-from typing import List, Optional
 
 from models.rota import Rota
 from config.settings import (

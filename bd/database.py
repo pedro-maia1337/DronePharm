@@ -1,10 +1,8 @@
 # =============================================================================
-# banco/database.py
-# Conexão assíncrona com Azure Database for PostgreSQL — Flexible Server
+# bd/database.py
+# Conexão assíncrona com o PostgreSQL (container local ou Azure Flexible Server)
 #
-# Driver: asyncpg — único driver async com wheels nativos para
-#         Windows + Python 3.13. psycopg3[binary] ainda não distribui
-#         wheel compilado para Python 3.13 no Windows (março/2026).
+# Driver: asyncpg
 #
 # SSL no asyncpg
 # --------------
@@ -15,7 +13,7 @@
 # Modos disponíveis (AZURE_PG_SSL no .env):
 #   require      → SSL obrigatório, sem verificação do certificado do servidor
 #   verify-full  → SSL + verifica CA DigiCert + hostname (máxima segurança)
-#   disable      → Sem SSL (Azure recusa — não usar em produção)
+#   disable      → Sem SSL (banco local do docker-compose; o Azure recusa)
 #
 # Configuração via .env:
 #   AZURE_PG_HOST=seu-servidor.postgres.database.azure.com
@@ -126,13 +124,13 @@ def _ssl_connect_args(ssl_mode: str) -> dict:
 
     verify-full  ssl.create_default_context(cafile=...) com check_hostname=True
                  e verify_mode=CERT_REQUIRED — máxima segurança.
-                 Requer o certificado raiz DigiCert em banco/certs/.
+                 Requer o certificado raiz DigiCert em bd/certs/.
                  Download: https://www.digicert.com/CACerts/DigiCertGlobalRootCA.crt.pem
 
-    disable      Sem SSL. O Azure Flexible Server recusa conexões sem TLS.
+    disable      Sem SSL, para o banco local. O Azure recusa conexões sem TLS.
     """
     if ssl_mode == "disable":
-        log.warning("AZURE_PG_SSL=disable — Azure PostgreSQL recusará a conexão sem TLS!")
+        log.info("AZURE_PG_SSL=disable — conexão sem TLS (aceita só por bancos locais).")
         return {}
 
     if ssl_mode == "require":
@@ -170,9 +168,13 @@ def _ssl_connect_args(ssl_mode: str) -> dict:
 
 _db_url, _connect_args = _build_connection()
 
+# As colunas são TIMESTAMP sem fuso e guardam UTC. Fixar o fuso da sessão garante
+# que NOW() também grave UTC, qualquer que seja a configuração do servidor.
+_connect_args = {**_connect_args, "server_settings": {"timezone": "UTC"}}
+
 # Loga apenas host/banco — NUNCA credenciais
 _log_host = _db_url.split("@")[-1].split("?")[0] if "@" in _db_url else "?"
-log.info(f"Azure PostgreSQL (asyncpg) → {_log_host}")
+log.info(f"PostgreSQL (asyncpg) → {_log_host}")
 
 engine: AsyncEngine = create_async_engine(
     _db_url,
@@ -214,80 +216,50 @@ class Base(DeclarativeBase):
 # CICLO DE VIDA
 # =============================================================================
 
+# Ajustes idempotentes para bancos criados por versões anteriores.
+_MIGRACOES = (
+    "UPDATE pedidos SET status = 'calculado' WHERE status = 'em_rota'",
+    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS despachado_em TIMESTAMP",
+    "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS estimativa_entrega_em TIMESTAMP",
+    "ALTER TABLE farmacias ADD COLUMN IF NOT EXISTS criada_em TIMESTAMP DEFAULT NOW()",
+    "ALTER TABLE drones ADD COLUMN IF NOT EXISTS cadastrado_em TIMESTAMP DEFAULT NOW()",
+    "ALTER TABLE drones ADD COLUMN IF NOT EXISTS atualizado_em TIMESTAMP DEFAULT NOW()",
+    "ALTER TABLE telemetria ADD COLUMN IF NOT EXISTS direcao DOUBLE PRECISION",
+    "ALTER TABLE rotas ADD COLUMN IF NOT EXISTS velocidade_simulacao DOUBLE PRECISION",
+)
+
+
 async def init_db():
     """
-    Cria todas as tabelas no Azure PostgreSQL via SQLAlchemy ORM.
-    Chamado no startup do FastAPI (lifespan em servidor/app.py).
+    Cria as tabelas que faltam e aplica as migrações, em uma única transação.
 
-    IMPORTANTE — PostGIS no Azure Flexible Server:
-    Antes de rodar pela primeira vez, adicione 'postgis' em:
-      Portal Azure → seu servidor → Parâmetros do servidor → azure.extensions
-    Referência:
-      https://learn.microsoft.com/azure/postgresql/flexible-server/concepts-extensions
+    Chamado na inicialização da API. Uma falha interrompe a inicialização: subir
+    com o schema incompleto só adiaria o erro para a primeira requisição.
     """
     from bd import models  # noqa: F401 — registra modelos no metadata
 
     async with engine.begin() as conn:
-        for ext in ("postgis", "postgis_topology"):
-            try:
-                await conn.execute(text(f"CREATE EXTENSION IF NOT EXISTS {ext};"))
-                log.info(f"Extensão {ext} habilitada.")
-            except Exception as e:
-                log.warning(
-                    f"Extensão {ext} não habilitada: {e}\n"
-                    "Habilite em: Portal Azure → seu servidor → "
-                    "Parâmetros do servidor → azure.extensions"
-                )
-
         await conn.run_sync(Base.metadata.create_all)
+        for sql in _MIGRACOES:
+            await conn.execute(text(sql))
 
-        # Migração Fase A — valor legado `em_rota` → `calculado` (máquina de estados)
-        try:
-            res = await conn.execute(
-                text("UPDATE pedidos SET status = 'calculado' WHERE status = 'em_rota'")
-            )
-            n = res.rowcount if res else 0
-            if n:
-                log.info("Migração Fase A: %s pedido(s) atualizados (em_rota → calculado).", n)
-        except Exception as exc:
-            log.warning("Migração Fase A (em_rota → calculado) não aplicada: %s", exc)
-
-        # Migração Fase C — timestamps de despacho e ETA (bases já existentes)
-        for sql, label in (
-            (
-                "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS despachado_em TIMESTAMP",
-                "despachado_em",
-            ),
-            (
-                "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS estimativa_entrega_em TIMESTAMP",
-                "estimativa_entrega_em",
-            ),
-        ):
-            try:
-                await conn.execute(text(sql))
-                log.info("Migração Fase C: coluna %s verificada.", label)
-            except Exception as exc:
-                log.warning("Migração Fase C (%s): %s", label, exc)
-
-    log.info("Azure PostgreSQL inicializado — tabelas criadas/verificadas.")
+    log.info("PostgreSQL inicializado — tabelas criadas/verificadas.")
 
 
 async def close_db():
     """Fecha o pool. Chamado no shutdown do FastAPI."""
     await engine.dispose()
-    log.info("Pool Azure PostgreSQL (asyncpg) encerrado.")
+    log.info("Pool PostgreSQL (asyncpg) encerrado.")
 
 
 async def check_db_connection() -> bool:
-    """Health check — verifica conexão com o Azure. Usado em GET /health."""
+    """Verifica a conexão com o banco. Usado em GET /health."""
     try:
         async with engine.connect() as conn:
-            result = await conn.execute(text("SELECT version()"))
-            version = result.scalar()
-            log.debug(f"Azure PostgreSQL: {version}")
+            await conn.execute(text("SELECT 1"))
         return True
     except Exception as e:
-        log.error(f"Falha na conexão com Azure PostgreSQL (asyncpg): {e}")
+        log.error(f"Falha na conexão com o PostgreSQL: {e}")
         return False
 
 
@@ -307,5 +279,3 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
         except Exception:
             await session.rollback()
             raise
-        finally:
-            await session.close()

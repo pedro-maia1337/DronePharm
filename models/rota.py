@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional
 from models.pedido import Pedido, Coordenada
-from config.settings import DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE, DEPOSITO_NOME
+from config.settings import DEPOSITO_NOME, DRONE_ALTITUDE_VOO_M, PRIORIDADE_URGENTE
 
 
 @dataclass
@@ -18,9 +18,8 @@ class Waypoint:
     """
     coordenada:   Coordenada
     pedido:       Optional[Pedido] = None   # None = depósito
-    altitude_m:   float            = 50.0
-    velocidade_ms: float           = 10.0
-    tempo_espera_s: int            = 30     # Tempo de pouso/decolagem
+    altitude_m:   float            = DRONE_ALTITUDE_VOO_M   # relativa ao depósito
+    nome:         Optional[str]    = None   # Nome do depósito
 
     @property
     def eh_deposito(self) -> bool:
@@ -29,7 +28,7 @@ class Waypoint:
     @property
     def label(self) -> str:
         if self.eh_deposito:
-            return DEPOSITO_NOME
+            return self.nome or DEPOSITO_NOME
         return f"Pedido #{self.pedido.id}"
 
     def __repr__(self) -> str:
@@ -58,17 +57,17 @@ class Rota:
     energia_wh:         float          = 0.0
     custo:              float          = float("inf")
     viavel:             bool           = False
+    voavel:             bool           = False  # Respeita capacidade, autonomia e vento
+    restricoes:         List[str]      = field(default_factory=list)  # Violações encontradas
     geracoes_ga:        int            = 0      # Gerações do GA utilizadas
 
     # ------------------------------------------------------------------
     @classmethod
-    def deposito_waypoint(cls, coordenada: Optional[Coordenada] = None) -> Waypoint:
-        """Retorna o waypoint padrão do depósito central."""
-        return Waypoint(
-            coordenada=coordenada or Coordenada(DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE),
-            pedido=None,
-            tempo_espera_s=0
-        )
+    def deposito_waypoint(
+        cls, coordenada: Optional[Coordenada] = None, nome: Optional[str] = None
+    ) -> Waypoint:
+        """Waypoint do depósito (início e fim de toda rota)."""
+        return Waypoint(coordenada=coordenada or Coordenada.deposito_padrao(), nome=nome)
 
     # ------------------------------------------------------------------
     @property
@@ -90,7 +89,6 @@ class Rota:
 
     @property
     def tem_urgente(self) -> bool:
-        from config.settings import PRIORIDADE_URGENTE
         return any(p.prioridade == PRIORIDADE_URGENTE for p in self.pedidos)
 
     # ------------------------------------------------------------------

@@ -7,6 +7,7 @@
 # =============================================================================
 
 from __future__ import annotations
+from datetime import datetime
 from typing import List, Optional
 import logging
 
@@ -18,6 +19,7 @@ from algorithms.distancia import (
 )
 from algorithms.custo import calcular_custo_detalhado
 from constraints.verificador import Verificador
+from server.utils.datetime_utils import utc_now
 
 log = logging.getLogger(__name__)
 
@@ -42,11 +44,18 @@ class ClarkeWright:
         pedidos: List[Pedido],
         vento_ms: float = 0.0,
         deposito: Optional[Coordenada] = None,
+        deposito_nome: Optional[str] = None,
+        altitude_voo_m: Optional[float] = None,
+        agora: Optional[datetime] = None,
     ):
         self.drone     = drone
         self.pedidos   = pedidos
         self.vento_ms  = vento_ms
         self.deposito  = deposito
+        self.deposito_nome  = deposito_nome
+        self.altitude_voo_m = drone.altitude_voo_m if altitude_voo_m is None else altitude_voo_m
+        # Instante de referência dos prazos: o mesmo para todas as rotas avaliadas.
+        self.agora     = agora or utc_now()
         self.n         = len(pedidos)
 
         # Monta matriz e mapa de pedidos (índice 0 = depósito, 1..N = pedidos)
@@ -55,8 +64,8 @@ class ClarkeWright:
             incluir_deposito=True,
             deposito=deposito,
         )
-        self.pedidos_mapa  = {i + 1: p for i, p in enumerate(pedidos)}
         self.verificador   = Verificador(drone, pedidos, self.matriz)
+        self.pedidos_mapa  = self.verificador.pedidos_mapa
 
         log.info(f"Clarke-Wright iniciado: {self.n} pedidos | Drone: {drone.nome}")
 
@@ -91,9 +100,6 @@ class ClarkeWright:
         # PASSO 3: Itera pelos savings e combina rotas quando factível
         # ------------------------------------------------------------------
         for s_val, i, j in savings:
-            if s_val <= 0:
-                break   # Lista ordenada: savings abaixo de zero não valem
-
             rota_i = self._encontrar_rota(rotas, i)
             rota_j = self._encontrar_rota(rotas, j)
 
@@ -101,13 +107,12 @@ class ClarkeWright:
             if rota_i is None or rota_j is None or rota_i is rota_j:
                 continue
 
-            # Verifica se i é o último da sua rota e j é o primeiro da outra
-            # (restrição de extremidade do Clarke-Wright)
+            # Só pontos ligados ao depósito (extremidades) podem ser unidos
             if not self._podem_combinar(rota_i, rota_j, i, j):
                 continue
 
             rota_candidata = self._combinar(rota_i, rota_j, i, j)
-            resultado = self.verificador.verificar(rota_candidata, self.vento_ms)
+            resultado = self.verificador.verificar(rota_candidata, self.vento_ms, self.agora)
 
             if resultado.viavel:
                 rotas.remove(rota_i)
@@ -121,34 +126,36 @@ class ClarkeWright:
     # ------------------------------------------------------------------
     def para_objetos_rota(self, sequencias: List[List[int]]) -> List[Rota]:
         """
-        Converte as sequências de índices em objetos Rota completos
-        com waypoints, métricas e status de viabilidade.
+        Converte as sequências de índices em objetos Rota completos,
+        com waypoints, métricas e resultado da verificação.
         """
-        rotas_obj = []
-        for seq in sequencias:
-            rota = Rota()
-            rota.adicionar_waypoint(Rota.deposito_waypoint(self.deposito))
+        return [self._para_objeto_rota(seq) for seq in sequencias]
 
-            pedidos_rota = [self.pedidos_mapa[i] for i in seq]
-            for p in pedidos_rota:
-                rota.adicionar_waypoint(
-                    Waypoint(coordenada=p.coordenada, pedido=p)
-                )
-            rota.adicionar_waypoint(Rota.deposito_waypoint(self.deposito))
+    def _para_objeto_rota(self, seq: List[int]) -> Rota:
+        pedidos_rota = [self.pedidos_mapa[i] for i in seq]
+        rota = Rota(waypoints=[
+            Rota.deposito_waypoint(self.deposito, self.deposito_nome),
+            *(Waypoint(coordenada=p.coordenada, pedido=p) for p in pedidos_rota),
+            Rota.deposito_waypoint(self.deposito, self.deposito_nome),
+        ])
+        for wp in rota.waypoints:
+            wp.altitude_m = self.altitude_voo_m
 
-            metricas = calcular_custo_detalhado(
-                seq, self.matriz, self.pedidos_mapa,
-                carga_kg=rota.carga_total_kg, vento_ms=self.vento_ms
-            )
-            rota.distancia_total_km = metricas["distancia_km"]
-            rota.tempo_total_s      = metricas["tempo_min"] * 60
-            rota.energia_wh         = metricas["energia_wh"]
-            rota.custo              = metricas["custo_total"]
-            rota.viavel             = self.verificador.verificar(seq, self.vento_ms).viavel
+        metricas = calcular_custo_detalhado(
+            seq, self.matriz, self.pedidos_mapa,
+            carga_kg=rota.carga_total_kg, vento_ms=self.vento_ms,
+            drone=self.drone, agora=self.agora,
+        )
+        verificacao = self.verificador.verificar(seq, self.vento_ms, self.agora)
 
-            rotas_obj.append(rota)
-
-        return rotas_obj
+        rota.distancia_total_km = metricas["distancia_km"]
+        rota.tempo_total_s      = metricas["tempo_min"] * 60
+        rota.energia_wh         = metricas["energia_wh"]
+        rota.custo              = metricas["custo_total"]
+        rota.viavel             = verificacao.viavel
+        rota.voavel             = verificacao.voavel
+        rota.restricoes         = verificacao.mensagens
+        return rota
 
     # ------------------------------------------------------------------
     # Métodos auxiliares internos
@@ -163,21 +170,9 @@ class ClarkeWright:
         return None
 
     @staticmethod
-    def _podem_combinar(
-        rota_i: List[int],
-        rota_j: List[int],
-        i: int, j: int
-    ) -> bool:
-        """
-        No Clarke-Wright paralelo, i deve ser a extremidade de rota_i
-        e j deve ser a extremidade de rota_j para que a combinação seja válida.
-        """
-        return (
-            (rota_i[-1] == i and rota_j[0] == j) or
-            (rota_i[0]  == i and rota_j[-1] == j) or
-            (rota_i[-1] == i and rota_j[-1] == j) or
-            (rota_i[0]  == i and rota_j[0]  == j)
-        )
+    def _podem_combinar(rota_i: List[int], rota_j: List[int], i: int, j: int) -> bool:
+        """i e j precisam ser extremidades (vizinhos do depósito) em suas rotas."""
+        return i in (rota_i[0], rota_i[-1]) and j in (rota_j[0], rota_j[-1])
 
     @staticmethod
     def _combinar(

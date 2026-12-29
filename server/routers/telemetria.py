@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/routers/telemetria.py
+# server/routers/telemetria.py
 # Telemetria do drone - /api/v1/telemetria
 # Integrado com WebSocket: cada POST faz broadcast em tempo real
 # =============================================================================
@@ -9,9 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bd.database import get_db
 from bd.repositories.telemetria_repo import TelemetriaRepository
-from server.schemas.schemas import TelemetriaCreate, TelemetriaResponse
+from server.schemas.schemas import (
+    TelemetriaCreate, TelemetriaListResponse, TelemetriaResponse,
+)
 from server.security.rest_auth import require_rest_ingest
 from server.services.telemetria_runtime import processar_telemetria
+from server.utils.datetime_utils import iso_utc
 
 router = APIRouter()
 
@@ -42,7 +45,7 @@ async def receber_telemetria(
         bateria_pct=body.bateria_pct,
         vento_ms=body.vento_ms,
         direcao_vento=body.direcao_vento,
-        status=body.status,
+        status=body.status.value,
         direcao=body.direcao,
     )
     return resultado["registro"]
@@ -66,6 +69,7 @@ async def ultima_telemetria(drone_id: str, db: AsyncSession = Depends(get_db)):
 
 @router.get(
     "/{drone_id}/historico",
+    response_model=TelemetriaListResponse,
     summary="Historico de telemetria",
     description="Retorna os ultimos N snapshots de telemetria, do mais recente ao mais antigo.",
 )
@@ -98,5 +102,5 @@ async def posicao_drone(drone_id: str, db: AsyncSession = Depends(get_db)):
         "altitude_m": registro.altitude_m,
         "bateria_pct": registro.bateria_pct,
         "status": registro.status,
-        "atualizado_em": registro.criado_em,
+        "atualizado_em": iso_utc(registro.criado_em),
     }

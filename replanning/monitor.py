@@ -29,7 +29,7 @@ from algorithms.distancia import haversine
 from server.utils.datetime_utils import ensure_datetime_utc, utc_now
 from config.settings import (
     DRONE_BATERIA_MINIMA, VENTO_MAX_OPERACIONAL_MS,
-    MAVLINK_CICLO_TELEM_S, DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE,
+    MAVLINK_CICLO_TELEM_S,
 )
 
 log = logging.getLogger(__name__)
@@ -144,8 +144,10 @@ class _MonitorBase:
         self._ativo = False
 
     def _finalizar(self):
-        deposito = Coordenada(DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE)
-        self.drone.posicao_atual      = deposito
+        self.drone.posicao_atual      = (
+            self.rota.waypoints[-1].coordenada
+            if self.rota.waypoints else Coordenada.deposito_padrao()
+        )
         self.drone.status             = StatusDrone.AGUARDANDO
         self.drone.descarregar()
         self.drone.missoes_realizadas += 1

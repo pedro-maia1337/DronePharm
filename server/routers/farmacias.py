@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/routers/farmacias.py
+# server/routers/farmacias.py
 # CRUD completo de farmácias — /api/v1/farmacias
 # =============================================================================
 

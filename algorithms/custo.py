@@ -1,248 +1,198 @@
 # =============================================================================
 # algorithms/custo.py
 # Função de custo multi-objetivo ponderada para avaliação de rotas
+#
+#   f(r) = 0,35·T/3600 + 0,25·E/150 + 0,20·D/20 + 0,20·P/3600
+#
+# T, E e P dependem do drone escolhido (velocidade, capacidade, consumo e tempo
+# de pouso). Sem drone informado, valem os parâmetros padrão de settings.py.
 # =============================================================================
 
 from __future__ import annotations
-from typing import List
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional
+
+from algorithms.distancia import distancia_rota
+from config.settings import (
+    CUSTO_PESO_DISTANCIA, CUSTO_PESO_ENERGIA, CUSTO_PESO_PRIORIDADE, CUSTO_PESO_TEMPO,
+    CUSTO_REF_DISTANCIA_KM, CUSTO_REF_ENERGIA_WH, CUSTO_REF_PENALIDADE_S, CUSTO_REF_TEMPO_S,
+    PRIORIDADE_PESO_CUSTO,
+)
+from models.drone import Drone
+from models.pedido import Pedido
 from server.utils.datetime_utils import ensure_datetime_utc, utc_now
 
-from config.settings import (
-    CUSTO_PESO_TEMPO, CUSTO_PESO_ENERGIA, CUSTO_PESO_DISTANCIA, CUSTO_PESO_PRIORIDADE,
-    CUSTO_REF_TEMPO_S, CUSTO_REF_ENERGIA_WH, CUSTO_REF_DISTANCIA_KM, CUSTO_REF_PENALIDADE_S,
-    DRONE_VELOCIDADE_MS, DRONE_TEMPO_POUSO_S,
-    DRONE_CONSUMO_BASE_WH_KM, DRONE_CAPACIDADE_MAX_KG,
-    VENTO_FATOR_POR_MS, PRIORIDADE_PESO_CUSTO,
-)
-from algorithms.distancia import distancia_rota, distancia_parcial_rota
+_DRONE_PADRAO = Drone(id="padrao")
+
+_PESOS_PADRAO = {
+    "tempo":      CUSTO_PESO_TEMPO,
+    "energia":    CUSTO_PESO_ENERGIA,
+    "distancia":  CUSTO_PESO_DISTANCIA,
+    "prioridade": CUSTO_PESO_PRIORIDADE,
+}
 
 
 # =============================================================================
 # ESTIMATIVAS DE TEMPO E ENERGIA
 # =============================================================================
 
-def estimar_tempo_rota_s(
-    sequencia: List[int],
-    matriz,
-    velocidade_ms: float = DRONE_VELOCIDADE_MS,
-    tempo_pouso_s: int   = DRONE_TEMPO_POUSO_S,
-) -> float:
+def estimar_tempo_rota_s(sequencia: List[int], matriz, drone: Optional[Drone] = None) -> float:
+    """Tempo total da rota (s): voo de ida e volta mais um pouso por entrega."""
+    drone = drone or _DRONE_PADRAO
+    distancia_m = distancia_rota(sequencia, matriz) * 1000.0
+    return distancia_m / drone.velocidade_ms + len(sequencia) * drone.tempo_pouso_s
+
+
+def tempos_chegada_s(sequencia: List[int], matriz, drone: Optional[Drone] = None) -> List[float]:
     """
-    Estima o tempo total de uma rota em segundos,
-    incluindo tempo de voo e pousos intermediários.
+    Instante (s após a decolagem) em que cada pedido da sequência é entregue.
 
-    Parâmetros
-    ----------
-    sequencia    : índices dos pedidos (1-based, sem o depósito)
-    matriz       : matriz de distâncias (km)
-    velocidade_ms: velocidade de cruzeiro do drone (m/s)
-    tempo_pouso_s: tempo de pouso em cada waypoint (s)
-
-    Retorna
-    -------
-    float : tempo total estimado em segundos
+    Inclui os pousos das entregas anteriores e o da própria entrega.
     """
-    distancia_km = distancia_rota(sequencia, matriz)
-    distancia_m  = distancia_km * 1000.0
-    tempo_voo_s  = distancia_m / velocidade_ms
-    n_pousos     = len(sequencia)   # Um pouso por entrega
-    return tempo_voo_s + (n_pousos * tempo_pouso_s)
-
-
-def estimar_tempo_parcial_s(
-    sequencia: List[int],
-    matriz,
-    ate_indice: int,
-    velocidade_ms: float = DRONE_VELOCIDADE_MS,
-    tempo_pouso_s: int   = DRONE_TEMPO_POUSO_S,
-) -> float:
-    """
-    Estima o tempo de chegada ao pedido na posição `ate_indice` da sequência,
-    considerando a rota parcial depósito → seq[0] → ... → seq[ate_indice].
-
-    Inclui pousos intermediários em cada entrega anterior.
-
-    Parâmetros
-    ----------
-    sequencia   : sequência completa da rota (1-based, sem depósito)
-    matriz      : matriz de distâncias
-    ate_indice  : posição 0-based do pedido alvo na sequência
-
-    Retorna
-    -------
-    float : tempo estimado em segundos até a entrega do pedido alvo
-    """
-    dist_km  = distancia_parcial_rota(sequencia, matriz, ate_indice)
-    dist_m   = dist_km * 1000.0
-    n_pousos = ate_indice + 1   # Inclui o pouso no próprio pedido alvo
-    return dist_m / velocidade_ms + n_pousos * tempo_pouso_s
+    drone = drone or _DRONE_PADRAO
+    tempos: List[float] = []
+    decorrido = 0.0
+    anterior = 0
+    for idx in sequencia:
+        decorrido += float(matriz[anterior][idx]) * 1000.0 / drone.velocidade_ms
+        decorrido += drone.tempo_pouso_s
+        tempos.append(decorrido)
+        anterior = idx
+    return tempos
 
 
 def estimar_energia_wh(
     sequencia: List[int],
     matriz,
-    carga_kg:  float = 0.0,
-    vento_ms:  float = 0.0,
+    carga_kg: float = 0.0,
+    vento_ms: float = 0.0,
+    drone: Optional[Drone] = None,
 ) -> float:
     """
-    Estima o consumo de energia para uma rota (Wh).
+    Consumo de energia da rota (Wh): cresce com distância, carga e vento > 5 m/s.
 
-    O consumo aumenta com:
-    - Distância percorrida
-    - Peso da carga transportada
-    - Velocidade do vento contrário (acima de 5 m/s)
+    A carga é tratada como constante em toda a rota (limite superior), como no
+    modelo do artigo.
     """
-    distancia_km = distancia_rota(sequencia, matriz)
-    fator_carga  = 1.0 + (carga_kg / DRONE_CAPACIDADE_MAX_KG) * 0.30
-    fator_vento  = 1.0 + max(0.0, vento_ms - 5.0) * VENTO_FATOR_POR_MS
-    return distancia_km * DRONE_CONSUMO_BASE_WH_KM * fator_carga * fator_vento
+    drone = drone or _DRONE_PADRAO
+    return drone.consumo_energia_wh(
+        distancia_rota(sequencia, matriz), vento_ms=vento_ms, carga_kg=carga_kg
+    )
 
 
 # =============================================================================
-# PENALIDADE DE PRIORIDADE (corrigida — tempo por prefixo)
+# PENALIDADE DE PRIORIDADE
 # =============================================================================
 
 def penalidade_prioridade(
     sequencia: List[int],
-    pedidos_mapa: dict,
-    tempo_estimado_s: float,  # mantido por compatibilidade, não usado internamente
-    matriz=None,
+    pedidos_mapa: Dict[int, Pedido],
+    matriz,
+    drone: Optional[Drone] = None,
+    agora: Optional[datetime] = None,
 ) -> float:
     """
-    Calcula a penalidade acumulada por pedidos urgentes com risco de atraso.
+    Soma dos atrasos previstos (s), ponderados pela prioridade de cada pedido.
 
-    Correção (B6): cada pedido é comparado com o tempo estimado de chegada
-    **até ele especificamente** (tempo prefixo da rota), não com o tempo
-    total do voo. Isso evita superpenalizar pedidos no início da sequência.
-
-    Se `matriz` não for fornecida (compatibilidade retroativa), usa o
-    tempo total da rota — comportamento legado e menos preciso.
-
-    Parâmetros
-    ----------
-    sequencia        : índices dos pedidos (1-based, sem depósito)
-    pedidos_mapa     : dict {idx_matriz -> Pedido}
-    tempo_estimado_s : tempo total da rota (usado só como fallback sem matriz)
-    matriz           : matriz de distâncias (recomendado — habilita tempo parcial)
-
-    Retorna
-    -------
-    float : penalidade total (0 = sem atrasos)
+    Cada pedido é comparado com o tempo de chegada até ele, e não com o tempo
+    total da rota; assim, entregar o urgente primeiro reduz a penalidade.
     """
+    agora = agora or utc_now()
     penalidade = 0.0
-    agora      = utc_now()
 
-    for pos, idx in enumerate(sequencia):
+    for idx, chegada_s in zip(sequencia, tempos_chegada_s(sequencia, matriz, drone)):
         pedido = pedidos_mapa.get(idx)
         if pedido is None or pedido.janela_fim is None:
             continue
-
-        # Tempo até chegar a ESTE pedido especificamente (prefixo da rota)
-        if matriz is not None:
-            tempo_ate_pedido = estimar_tempo_parcial_s(sequencia, matriz, pos)
-        else:
-            # Fallback legado: usa tempo total (menos preciso)
-            tempo_ate_pedido = tempo_estimado_s
-
-        tempo_restante = (ensure_datetime_utc(pedido.janela_fim) - agora).total_seconds()
-        if tempo_ate_pedido > tempo_restante:
-            atraso_s   = tempo_ate_pedido - tempo_restante
-            peso       = PRIORIDADE_PESO_CUSTO.get(pedido.prioridade, 1.0)
-            penalidade += atraso_s * peso
+        restante_s = (ensure_datetime_utc(pedido.janela_fim) - agora).total_seconds()
+        atraso_s = chegada_s - restante_s
+        if atraso_s > 0:
+            penalidade += atraso_s * PRIORIDADE_PESO_CUSTO.get(pedido.prioridade, 1.0)
 
     return penalidade
 
 
 # =============================================================================
-# NORMALIZAÇÃO
+# FUNÇÃO DE CUSTO
 # =============================================================================
 
-def _normaliza(valor: float, referencia: float) -> float:
-    """Normaliza um valor para [0, ∞) com referência como ponto unitário."""
-    if referencia == 0:
-        return 0.0
-    return valor / referencia
+@dataclass(frozen=True)
+class ComponentesCusto:
+    """Valores brutos (sem normalização) que compõem o custo de uma rota."""
+    tempo_s: float
+    energia_wh: float
+    distancia_km: float
+    penalidade_s: float
+
+    def total(self, pesos: Optional[Dict[str, float]] = None) -> float:
+        p = pesos or _PESOS_PADRAO
+        return (
+            p["tempo"]        * self.tempo_s      / CUSTO_REF_TEMPO_S
+            + p["energia"]    * self.energia_wh   / CUSTO_REF_ENERGIA_WH
+            + p["distancia"]  * self.distancia_km / CUSTO_REF_DISTANCIA_KM
+            + p["prioridade"] * self.penalidade_s / CUSTO_REF_PENALIDADE_S
+        )
 
 
-# =============================================================================
-# FUNÇÃO DE CUSTO PRINCIPAL
-# =============================================================================
-
-def calcular_custo(
-    sequencia:    List[int],
+def _componentes(
+    sequencia: List[int],
     matriz,
-    pedidos_mapa: dict,
-    carga_kg:     float = 0.0,
-    vento_ms:     float = 0.0,
-    pesos:        dict  = None,
-) -> float:
-    """
-    Função de custo multi-objetivo ponderada.
-
-    Combina linearmente tempo, energia, distância e penalidade de prioridade
-    com os pesos configurados em settings.py (ou sobrescritos pelo parâmetro pesos).
-
-    Parâmetros
-    ----------
-    sequencia    : lista de índices dos pedidos na rota (1-based)
-    matriz       : matriz de distâncias numpy
-    pedidos_mapa : {idx_matriz -> Pedido}
-    carga_kg     : peso total da carga
-    vento_ms     : velocidade do vento (m/s)
-    pesos        : dict opcional com chaves 'tempo', 'energia', 'distancia', 'prioridade'
-
-    Retorna
-    -------
-    float : custo normalizado (menor = melhor rota)
-    """
-    if not sequencia:
-        return float("inf")
-
-    if pesos is None:
-        pesos = {
-            "tempo":      CUSTO_PESO_TEMPO,
-            "energia":    CUSTO_PESO_ENERGIA,
-            "distancia":  CUSTO_PESO_DISTANCIA,
-            "prioridade": CUSTO_PESO_PRIORIDADE,
-        }
-
-    distancia_km   = distancia_rota(sequencia, matriz)
-    tempo_s        = estimar_tempo_rota_s(sequencia, matriz)
-    energia_wh     = estimar_energia_wh(sequencia, matriz, carga_kg, vento_ms)
-    # Passa a matriz para usar tempo por prefixo (correção B6)
-    pen_prioridade = penalidade_prioridade(sequencia, pedidos_mapa, tempo_s, matriz)
-
-    return (
-        pesos["tempo"]      * _normaliza(tempo_s,        CUSTO_REF_TEMPO_S)      +
-        pesos["energia"]    * _normaliza(energia_wh,     CUSTO_REF_ENERGIA_WH)   +
-        pesos["distancia"]  * _normaliza(distancia_km,   CUSTO_REF_DISTANCIA_KM) +
-        pesos["prioridade"] * _normaliza(pen_prioridade, CUSTO_REF_PENALIDADE_S)
+    pedidos_mapa: Dict[int, Pedido],
+    carga_kg: float,
+    vento_ms: float,
+    drone: Optional[Drone],
+    agora: Optional[datetime],
+) -> ComponentesCusto:
+    return ComponentesCusto(
+        tempo_s=estimar_tempo_rota_s(sequencia, matriz, drone),
+        energia_wh=estimar_energia_wh(sequencia, matriz, carga_kg, vento_ms, drone),
+        distancia_km=distancia_rota(sequencia, matriz),
+        penalidade_s=penalidade_prioridade(sequencia, pedidos_mapa, matriz, drone, agora),
     )
 
 
-def calcular_custo_detalhado(
-    sequencia:    List[int],
+def calcular_custo(
+    sequencia: List[int],
     matriz,
-    pedidos_mapa: dict,
-    carga_kg:     float = 0.0,
-    vento_ms:     float = 0.0,
-) -> dict:
+    pedidos_mapa: Dict[int, Pedido],
+    carga_kg: float = 0.0,
+    vento_ms: float = 0.0,
+    pesos: Optional[Dict[str, float]] = None,
+    drone: Optional[Drone] = None,
+    agora: Optional[datetime] = None,
+) -> float:
     """
-    Retorna o custo com detalhamento de cada componente.
-    Útil para relatórios, logs e análise pós-execução.
-    """
-    distancia_km   = distancia_rota(sequencia, matriz)
-    tempo_s        = estimar_tempo_rota_s(sequencia, matriz)
-    energia_wh     = estimar_energia_wh(sequencia, matriz, carga_kg, vento_ms)
-    pen_prioridade = penalidade_prioridade(sequencia, pedidos_mapa, tempo_s, matriz)
-    custo_total    = calcular_custo(sequencia, matriz, pedidos_mapa, carga_kg, vento_ms)
+    Custo normalizado da rota (menor = melhor). Rota vazia tem custo infinito.
 
+    `agora` fixa o instante de decolagem usado nos prazos; informe-o ao comparar
+    várias rotas para que todas sejam avaliadas no mesmo instante.
+    """
+    if not sequencia:
+        return float("inf")
+    return _componentes(
+        sequencia, matriz, pedidos_mapa, carga_kg, vento_ms, drone, agora
+    ).total(pesos)
+
+
+def calcular_custo_detalhado(
+    sequencia: List[int],
+    matriz,
+    pedidos_mapa: Dict[int, Pedido],
+    carga_kg: float = 0.0,
+    vento_ms: float = 0.0,
+    drone: Optional[Drone] = None,
+    agora: Optional[datetime] = None,
+) -> dict:
+    """Custo com o detalhamento de cada componente, para relatórios e persistência."""
+    c = _componentes(sequencia, matriz, pedidos_mapa, carga_kg, vento_ms, drone, agora)
     return {
-        "custo_total":    custo_total,
-        "distancia_km":   round(distancia_km, 4),
-        "tempo_min":      round(tempo_s / 60, 2),
-        "energia_wh":     round(energia_wh, 2),
-        "pen_prioridade": round(pen_prioridade, 2),
+        "custo_total":    c.total() if sequencia else float("inf"),
+        "distancia_km":   round(c.distancia_km, 4),
+        "tempo_min":      round(c.tempo_s / 60, 2),
+        "energia_wh":     round(c.energia_wh, 2),
+        "pen_prioridade": round(c.penalidade_s, 2),
         "n_entregas":     len(sequencia),
         "carga_kg":       round(carga_kg, 3),
     }

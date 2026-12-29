@@ -1,15 +1,12 @@
 # =============================================================================
-# banco/repositories/log_repo.py
+# bd/repositories/log_repo.py
 # Repositório para LogSistema e RastreabilidadePedido
 # =============================================================================
 
-import logging
 from typing import List, Optional
 from sqlalchemy import select, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 from bd.models import LogSistema, RastreabilidadePedido
-
-log = logging.getLogger(__name__)
 
 
 class LogRepository:
@@ -65,35 +62,10 @@ class RastreabilidadeRepository:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def registrar_transicao(
-        self,
-        pedido_id:   int,
-        status_de:   str,
-        status_para: str,
-        drone_id:    Optional[str]   = None,
-        rota_id:     Optional[int]   = None,
-        latitude:    Optional[float] = None,
-        longitude:   Optional[float] = None,
-        observacao:  Optional[str]   = None,
-    ) -> RastreabilidadePedido:
-        entry = RastreabilidadePedido(
-            pedido_id=pedido_id,
-            status_de=status_de,
-            status_para=status_para,
-            drone_id=drone_id,
-            rota_id=rota_id,
-            latitude=latitude,
-            longitude=longitude,
-            observacao=observacao,
-        )
-        self.db.add(entry)
-        await self.db.flush()
-        return entry
-
     async def trilha_pedido(self, pedido_id: int) -> List[RastreabilidadePedido]:
         result = await self.db.execute(
             select(RastreabilidadePedido)
             .where(RastreabilidadePedido.pedido_id == pedido_id)
-            .order_by(RastreabilidadePedido.criado_em)
+            .order_by(RastreabilidadePedido.criado_em, RastreabilidadePedido.id)
         )
         return list(result.scalars().all())

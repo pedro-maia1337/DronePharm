@@ -13,7 +13,6 @@ from domain.pedido_estado import (
     OperacaoTransicaoPedido,
     StatusPedido,
     TransicaoPedidoInvalidaError,
-    legado_em_rota_para_calculado,
     validar_transicao_pedido,
 )
 
@@ -95,10 +94,6 @@ class TestDominioTransicoes:
                 StatusPedido.PENDENTE,
                 OperacaoTransicaoPedido.API_CANCELAR,
             )
-
-    def test_normaliza_legado_em_rota(self):
-        assert legado_em_rota_para_calculado("em_rota") == StatusPedido.CALCULADO
-        assert legado_em_rota_para_calculado("pendente") == "pendente"
 
     def test_telem_despacho_calculado_para_despachado(self):
         validar_transicao_pedido(

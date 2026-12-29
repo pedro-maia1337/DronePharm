@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import FrozenSet, Optional, Tuple
+from typing import Dict, FrozenSet, Optional, Tuple
 
 # Status canônicos (string no banco — coluna VARCHAR)
 class StatusPedido:
@@ -54,7 +54,6 @@ class OperacaoTransicaoPedido(str, Enum):
     API_ENTREGAR = "api_entregar"          # em_voo → entregue
     TELEM_DESPACHO = "telem_despacho"      # calculado → despachado (missão ativa / telemetria)
     TELEM_EM_VOO = "telem_em_voo"          # despachado → em_voo (movimento confirmado)
-    SISTEMA_INTERNO = "sistema_interno"    # reservado
 
 
 class TransicaoPedidoInvalidaError(ValueError):
@@ -71,35 +70,21 @@ class TransicaoPedidoInvalidaError(ValueError):
         super().__init__(detail)
 
 
-def _par_valido(origem: str, destino: str, operacao: OperacaoTransicaoPedido) -> bool:
-    o, d = origem, destino
-    if operacao == OperacaoTransicaoPedido.ROTAS_CALCULAR:
-        return o == StatusPedido.PENDENTE and d == StatusPedido.CALCULADO
-    if operacao == OperacaoTransicaoPedido.ROTAS_DESPACHAR:
-        return o == StatusPedido.CALCULADO and d == StatusPedido.DESPACHADO
-    if operacao == OperacaoTransicaoPedido.ROTAS_CONCLUIR:
-        return o in (
-            StatusPedido.CALCULADO,
-            StatusPedido.DESPACHADO,
-            StatusPedido.EM_VOO,
-        ) and d == StatusPedido.ENTREGUE
-    if operacao == OperacaoTransicaoPedido.ROTAS_ABORTAR:
-        return o in (
-            StatusPedido.CALCULADO,
-            StatusPedido.DESPACHADO,
-            StatusPedido.EM_VOO,
-        ) and d == StatusPedido.PENDENTE
-    if operacao == OperacaoTransicaoPedido.API_CANCELAR:
-        return o in (StatusPedido.PENDENTE, StatusPedido.CALCULADO) and d == StatusPedido.CANCELADO
-    if operacao == OperacaoTransicaoPedido.API_ENTREGAR:
-        return o == StatusPedido.EM_VOO and d == StatusPedido.ENTREGUE
-    if operacao == OperacaoTransicaoPedido.TELEM_DESPACHO:
-        return o == StatusPedido.CALCULADO and d == StatusPedido.DESPACHADO
-    if operacao == OperacaoTransicaoPedido.TELEM_EM_VOO:
-        return o == StatusPedido.DESPACHADO and d == StatusPedido.EM_VOO
-    if operacao == OperacaoTransicaoPedido.SISTEMA_INTERNO:
-        return False
-    return False
+_EM_ROTA = frozenset({StatusPedido.CALCULADO, StatusPedido.DESPACHADO, StatusPedido.EM_VOO})
+
+# operação → (estados de origem aceitos, estado de destino)
+_TRANSICOES: Dict[OperacaoTransicaoPedido, Tuple[FrozenSet[str], str]] = {
+    OperacaoTransicaoPedido.ROTAS_CALCULAR:  (frozenset({StatusPedido.PENDENTE}), StatusPedido.CALCULADO),
+    OperacaoTransicaoPedido.ROTAS_DESPACHAR: (frozenset({StatusPedido.CALCULADO}), StatusPedido.DESPACHADO),
+    OperacaoTransicaoPedido.TELEM_DESPACHO:  (frozenset({StatusPedido.CALCULADO}), StatusPedido.DESPACHADO),
+    OperacaoTransicaoPedido.TELEM_EM_VOO:    (frozenset({StatusPedido.DESPACHADO}), StatusPedido.EM_VOO),
+    OperacaoTransicaoPedido.ROTAS_CONCLUIR:  (_EM_ROTA, StatusPedido.ENTREGUE),
+    OperacaoTransicaoPedido.ROTAS_ABORTAR:   (_EM_ROTA, StatusPedido.PENDENTE),
+    OperacaoTransicaoPedido.API_ENTREGAR:    (frozenset({StatusPedido.EM_VOO}), StatusPedido.ENTREGUE),
+    OperacaoTransicaoPedido.API_CANCELAR:    (
+        frozenset({StatusPedido.PENDENTE, StatusPedido.CALCULADO}), StatusPedido.CANCELADO,
+    ),
+}
 
 
 def validar_transicao_pedido(
@@ -115,12 +100,6 @@ def validar_transicao_pedido(
         raise TransicaoPedidoInvalidaError(
             origem, destino, operacao.value, "O novo status é igual ao atual."
         )
-    if not _par_valido(origem, destino, operacao):
+    origens, destino_esperado = _TRANSICOES[operacao]
+    if origem not in origens or destino != destino_esperado:
         raise TransicaoPedidoInvalidaError(origem, destino, operacao.value)
-
-
-def legado_em_rota_para_calculado(status: str) -> str:
-    """Normaliza valor antigo `em_rota` (pré–Fase A) para `calculado`."""
-    if status == "em_rota":
-        return StatusPedido.CALCULADO
-    return status

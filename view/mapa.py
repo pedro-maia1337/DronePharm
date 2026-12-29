@@ -1,5 +1,5 @@
 # =============================================================================
-# visualizacao/mapa.py
+# view/mapa.py
 # Visualização interativa de rotas do DronePharm usando Folium
 #
 # Gera mapas HTML interativos com:
@@ -13,17 +13,15 @@
 
 from __future__ import annotations
 import os
-import json
 import webbrowser
 from datetime import datetime
 from typing import List, Optional
 
-from models.pedido import Pedido, Coordenada
+from models.pedido import Pedido
 from models.rota import Rota
 from models.drone import Drone
 from config.settings import (
-    DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE, DEPOSITO_NOME,
-    PRIORIDADE_URGENTE, PRIORIDADE_NORMAL, PRIORIDADE_REABASTEC,
+    PRIORIDADE_URGENTE, PRIORIDADE_NORMAL,
 )
 
 # -----------------------------------------------------------------------------
@@ -75,6 +73,10 @@ class VisualizadorRotas:
         self.pedidos = pedidos
         self.rotas   = rotas
         self.titulo  = titulo
+        # Toda rota começa no depósito; sem rotas, usa o depósito padrão.
+        base = rotas[0].waypoints[0] if rotas and rotas[0].waypoints else Rota.deposito_waypoint()
+        self.deposito      = base.coordenada
+        self.deposito_nome = base.label
         self._mapa   = None
         self._caminho_html: Optional[str] = None
 
@@ -104,8 +106,8 @@ class VisualizadorRotas:
         os.makedirs(os.path.dirname(caminho) if os.path.dirname(caminho) else ".", exist_ok=True)
 
         # ── Centro do mapa: média das coordenadas de todos os pontos ──────────
-        todas_lats = [DEPOSITO_LATITUDE]  + [p.coordenada.latitude  for p in self.pedidos]
-        todas_lons = [DEPOSITO_LONGITUDE] + [p.coordenada.longitude for p in self.pedidos]
+        todas_lats = [self.deposito.latitude]  + [p.coordenada.latitude  for p in self.pedidos]
+        todas_lons = [self.deposito.longitude] + [p.coordenada.longitude for p in self.pedidos]
         centro     = [sum(todas_lats) / len(todas_lats), sum(todas_lons) / len(todas_lons)]
 
         # ── Inicializa o mapa base ────────────────────────────────────────────
@@ -193,11 +195,11 @@ class VisualizadorRotas:
         popup_html = f"""
         <div style="font-family:Arial;min-width:220px">
             <h4 style="color:{COR_DEPOSITO};margin:0 0 8px 0">🏭 Depósito Central</h4>
-            <b>{DEPOSITO_NOME}</b><br>
+            <b>{self.deposito_nome}</b><br>
             <hr style="margin:6px 0">
             <table style="width:100%;font-size:12px">
-                <tr><td>Latitude</td><td><b>{DEPOSITO_LATITUDE:.6f}</b></td></tr>
-                <tr><td>Longitude</td><td><b>{DEPOSITO_LONGITUDE:.6f}</b></td></tr>
+                <tr><td>Latitude</td><td><b>{self.deposito.latitude:.6f}</b></td></tr>
+                <tr><td>Longitude</td><td><b>{self.deposito.longitude:.6f}</b></td></tr>
                 <tr><td>Drone</td><td><b>{self.drone.nome}</b></td></tr>
                 <tr><td>Capacidade</td><td><b>{self.drone.capacidade_max_kg} kg</b></td></tr>
                 <tr><td>Autonomia</td><td><b>{self.drone.autonomia_max_km} km</b></td></tr>
@@ -207,9 +209,9 @@ class VisualizadorRotas:
         """
 
         folium.Marker(
-            location=[DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE],
+            location=[self.deposito.latitude, self.deposito.longitude],
             popup=folium.Popup(popup_html, max_width=260),
-            tooltip=f"🏭 {DEPOSITO_NOME}",
+            tooltip=f"🏭 {self.deposito_nome}",
             icon=icone,
         ).add_to(grupo)
 
@@ -219,7 +221,7 @@ class VisualizadorRotas:
         import folium
 
         folium.Circle(
-            location=[DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE],
+            location=[self.deposito.latitude, self.deposito.longitude],
             radius=self.drone.autonomia_max_km * 1000 / 2,   # raio = metade da autonomia (ida+volta)
             color=COR_DEPOSITO,
             fill=True,
@@ -317,7 +319,7 @@ class VisualizadorRotas:
         """Desenha as linhas de rota para cada voo com animação e popup."""
         import folium
 
-        deposito = [DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE]
+        deposito = [self.deposito.latitude, self.deposito.longitude]
 
         for i, rota in enumerate(self.rotas):
             if rota.esta_vazia():
@@ -672,7 +674,7 @@ def gerar_mapa_rotas(
 
     Exemplo
     -------
-    from visualizacao.mapa import gerar_mapa_rotas
+    from view.mapa import gerar_mapa_rotas
     gerar_mapa_rotas(drone, pedidos, rotas, abrir=True)
     """
     viz = VisualizadorRotas(drone, pedidos, rotas)

@@ -8,7 +8,9 @@
 # Docs: http://localhost:8000/docs
 # =============================================================================
 
-import sys, os
+import os
+import sys
+
 _RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _RAIZ not in sys.path:
     sys.path.insert(0, _RAIZ)
@@ -16,14 +18,14 @@ if _RAIZ not in sys.path:
 from contextlib import asynccontextmanager
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
 
 from server.middleware.logging_middleware import LoggingMiddleware
 from server.middleware.error_handler import ErrorHandlerMiddleware
 from server.middleware.rate_limit_middleware import RateLimitMiddleware
 from server.middleware.cors_config import configurar_cors
+from domain.pedido_estado import TransicaoPedidoInvalidaError
 
 log = logging.getLogger(__name__)
 
@@ -48,34 +50,13 @@ async def lifespan(app: FastAPI):
     await init_db()
     log.info("Banco de dados conectado.")
 
-    # Carrega coordenadas do depósito do banco e armazena no settings
-    # como fallback para módulos que ainda leem DEPOSITO_* diretamente.
-    # O router de rotas usa o depósito como parâmetro explícito (sem mutação).
-    from bd.database import AsyncSessionLocal
-    from config import settings as cfg
-
-    async with AsyncSessionLocal() as session:
-        try:
-            result = await session.execute(
-                text(
-                    "SELECT nome, latitude, longitude FROM farmacias "
-                    "WHERE deposito = TRUE AND ativa = TRUE ORDER BY id LIMIT 1"
-                )
-            )
-            dep = result.mappings().fetchone()
-            if dep:
-                cfg.DEPOSITO_LATITUDE  = dep["latitude"]
-                cfg.DEPOSITO_LONGITUDE = dep["longitude"]
-                cfg.DEPOSITO_NOME      = dep["nome"]
-                log.info(f"Depósito: {dep['nome']} ({dep['latitude']}, {dep['longitude']})")
-            else:
-                log.warning("Nenhum depósito ativo no banco.")
-        except Exception as exc:
-            log.error(f"Erro ao carregar depósito: {exc}")
+    from server.services.simulacao_voo import encerrar_simulacoes, retomar_simulacoes
+    await retomar_simulacoes()
 
     yield
 
     log.info("DronePharm Server encerrando...")
+    await encerrar_simulacoes()
     from bd.database import close_db
     await close_db()
 
@@ -91,7 +72,7 @@ app = FastAPI(
         "via drones em Farmácias Populares.\n\n"
         "**Algoritmo:** Clarke-Wright Savings + Algoritmo Genético\n"
         "**Hardware:** Arduino Mega + APM + MAVLink\n"
-        "**Banco:** Azure Database for PostgreSQL 16 + PostGIS\n\n"
+        "**Banco:** PostgreSQL 16\n\n"
         "### Fluxo típico\n"
         "1. `POST /api/v1/pedidos` — registra pedidos\n"
         "2. `POST /api/v1/rotas/calcular` — gera rotas otimizadas\n"
@@ -112,10 +93,18 @@ app = FastAPI(
 # MIDDLEWARES
 # =============================================================================
 
-app.add_middleware(LoggingMiddleware)
-configurar_cors(app)          # modo lido de CORS_MODE no .env (sem argumento hardcoded)
-app.add_middleware(RateLimitMiddleware)
+# O último adicionado é o mais externo. O CORS precisa envolver os demais para
+# que as respostas 429 e 500 também cheguem ao navegador com os cabeçalhos.
 app.add_middleware(ErrorHandlerMiddleware)
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(LoggingMiddleware)
+configurar_cors(app)
+
+
+@app.exception_handler(TransicaoPedidoInvalidaError)
+async def transicao_invalida(_request: Request, exc: TransicaoPedidoInvalidaError):
+    """O pedido mudou de estado e não aceita mais a operação solicitada."""
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
 
 # =============================================================================
 # ROUTERS HTTP

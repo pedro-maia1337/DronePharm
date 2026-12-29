@@ -1,3 +1,7 @@
+# =============================================================================
+# server/services/telemetria_runtime.py
+# Recebimento de um quadro de telemetria: persiste, sincroniza pedidos e notifica
+# =============================================================================
 from __future__ import annotations
 
 import logging
@@ -38,6 +42,16 @@ async def processar_telemetria(
     if not drone:
         raise HTTPException(status_code=404, detail=f"Drone '{drone_id}' não encontrado.")
 
+    # Alertas são emitidos quando a condição começa, não a cada quadro.
+    bateria_ja_critica = drone.bateria_pct <= DRONE_BATERIA_MINIMA
+    ja_em_emergencia   = drone.status == "emergencia"
+    vento_ja_excessivo = False
+    if vento_ms > VENTO_MAX_OPERACIONAL_MS:
+        anterior = await repo.buscar_ultima(drone_id)
+        vento_ja_excessivo = (
+            anterior is not None and anterior.vento_ms > VENTO_MAX_OPERACIONAL_MS
+        )
+
     registro = await repo.criar(
         drone_id=drone_id,
         latitude=latitude,
@@ -47,13 +61,14 @@ async def processar_telemetria(
         bateria_pct=bateria_pct,
         vento_ms=vento_ms,
         direcao_vento=direcao_vento,
+        direcao=direcao,
         status=status,
     )
 
-    await drone_repo.atualizar_posicao_e_bateria(
-        drone_id=drone_id,
-        latitude=latitude,
-        longitude=longitude,
+    await drone_repo.atualizar(
+        drone_id,
+        latitude_atual=latitude,
+        longitude_atual=longitude,
         bateria_pct=bateria_pct,
         status=status,
     )
@@ -65,6 +80,7 @@ async def processar_telemetria(
         longitude=longitude,
         velocidade_ms=velocidade_ms,
         status_payload=status,
+        velocidade_cruzeiro_ms=drone.velocidade_ms,
     )
 
     payload_telem = TelemetriaResponse.model_validate(registro).model_dump(mode="json")
@@ -73,14 +89,13 @@ async def processar_telemetria(
             "pedido_id": sync_pedidos.get("pedido_id"),
             "status_missao": sync_pedidos.get("status_missao") or status,
             "eta_segundos": sync_pedidos.get("eta_seg"),
-            "direcao": direcao if direcao is not None else direcao_vento,
         }
     )
     if extra_payload:
         payload_telem.update(extra_payload)
     await manager.broadcast_telemetria(drone_id, payload_telem)
 
-    if bateria_pct <= DRONE_BATERIA_MINIMA:
+    if bateria_pct <= DRONE_BATERIA_MINIMA and not bateria_ja_critica:
         log.critical(
             "BATERIA CRITICA: drone=%s bateria=%.1f%%",
             drone_id,
@@ -97,7 +112,7 @@ async def processar_telemetria(
             },
         )
 
-    if vento_ms > VENTO_MAX_OPERACIONAL_MS:
+    if vento_ms > VENTO_MAX_OPERACIONAL_MS and not vento_ja_excessivo:
         log.warning("VENTO EXCESSIVO: drone=%s vento=%.1f m/s", drone_id, vento_ms)
         await manager.broadcast_alerta(
             tipo="VENTO_EXCESSIVO",
@@ -109,7 +124,7 @@ async def processar_telemetria(
             },
         )
 
-    if status == "emergencia":
+    if status == "emergencia" and not ja_em_emergencia:
         await manager.broadcast_alerta(
             tipo="EMERGENCIA",
             drone_id=drone_id,
@@ -120,7 +135,7 @@ async def processar_telemetria(
             },
         )
 
-    disponiveis = await drone_repo.buscar_disponiveis()
+    frota = await drone_repo.listar()
     await manager.broadcast_status_frota(
         [
             {
@@ -131,7 +146,7 @@ async def processar_telemetria(
                 "latitude_atual": d.latitude_atual,
                 "longitude_atual": d.longitude_atual,
             }
-            for d in disponiveis
+            for d in frota
         ]
     )
 

@@ -1,44 +1,31 @@
 # =============================================================================
-# requirements.txt — DronePharm v2.0
+# requirements.txt — DronePharm
 # Instalar: pip install -r requirements.txt
 # =============================================================================
 
-# ── Núcleo do Algoritmo ───────────────────────────────────────────────────────
+# ── Otimização ────────────────────────────────────────────────────────────────
 numpy==1.26.4
-scipy==1.13.0
-deap==1.4.1
 
-# ── Dados Geoespaciais ────────────────────────────────────────────────────────
-haversine==2.8.1
-shapely==2.0.4
-geojson==3.1.0
-
-# ── Comunicação com Arduino ───────────────────────────────────────────────────
+# ── Comunicação com o drone (MAVLink pela porta serial) ───────────────────────
 pymavlink==2.4.41
 pyserial==3.5
 
-# ── APIs Externas ─────────────────────────────────────────────────────────────
+# ── APIs externas (clima e relevo) ────────────────────────────────────────────
 requests==2.32.4
 
 # ── Servidor FastAPI + WebSocket ──────────────────────────────────────────────
 fastapi==0.115.0
-uvicorn[standard]==0.30.6      # inclui websockets e httptools
+uvicorn[standard]==0.30.6
 pydantic==2.7.4
 python-dotenv==1.0.1
-websockets==12.0               # suporte WebSocket nativo para uvicorn
+websockets==12.0
 
-# ── Banco de Dados PostgreSQL + PostGIS ───────────────────────────────────────
+# ── PostgreSQL ────────────────────────────────────────────────────────────────
 sqlalchemy==2.0.31
 asyncpg==0.30.0
-alembic==1.13.2
 
-# ── Visualização de Rotas ─────────────────────────────────────────────────────
+# ── Mapas de análise ──────────────────────────────────────────────────────────
 folium==0.19.5
-matplotlib==3.8.4
-networkx==3.3
-
-# ── Simulação ─────────────────────────────────────────────────────────────────
-simpy==4.1.1
 
 # ── Testes ────────────────────────────────────────────────────────────────────
 pytest==8.3.5

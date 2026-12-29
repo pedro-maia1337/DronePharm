@@ -1,9 +1,8 @@
 # =============================================================================
-# banco/repositories/pedido_repo.py
+# bd/repositories/pedido_repo.py
 # Inclui gravação automática de rastreabilidade a cada mudança de status
 # =============================================================================
 
-import logging
 from datetime import datetime
 from typing import List, Optional, Sequence
 from sqlalchemy import func, select, update
@@ -11,13 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bd.models import Pedido, RastreabilidadePedido
 from domain.pedido_estado import (
     OperacaoTransicaoPedido,
-    TransicaoPedidoInvalidaError,
+    StatusPedido,
     validar_transicao_pedido,
 )
 from server.websocket.connection_manager import manager
-from server.utils.datetime_utils import to_db_datetime, utc_now
-
-log = logging.getLogger(__name__)
+from server.utils.datetime_utils import iso_utc, to_db_datetime, utc_now
 
 
 class PedidoRepository:
@@ -31,7 +28,8 @@ class PedidoRepository:
         await self.db.flush()
         await self.db.refresh(pedido)
         # Rastreabilidade: criação
-        await self._rastrear(pedido.id, "—", "pendente", observacao="Pedido criado")
+        self._rastrear(pedido.id, "—", "pendente", observacao="Pedido criado")
+        await self.db.flush()
         await self._emitir_evento_status(
             pedido.id,
             "pedido_criado",
@@ -45,9 +43,25 @@ class PedidoRepository:
         result = await self.db.execute(select(Pedido).where(Pedido.id == pedido_id))
         return result.scalar_one_or_none()
 
-    async def buscar_por_ids(self, ids: List[int]) -> List[Pedido]:
-        result = await self.db.execute(select(Pedido).where(Pedido.id.in_(ids)))
-        return list(result.scalars().all())
+    async def buscar_por_ids(
+        self, ids: Sequence[int], bloquear: bool = False
+    ) -> List[Pedido]:
+        """
+        Pedidos na mesma ordem de `ids` (a ordem de visita, no caso de uma rota).
+
+        `bloquear=True` relê as linhas e as trava até o fim da transação.
+        """
+        ids = list(dict.fromkeys(ids))
+        if not ids:
+            return []
+        query = select(Pedido).where(Pedido.id.in_(ids))
+        if bloquear:
+            # Ordem fixa de travamento: evita deadlock entre transações.
+            query = query.order_by(Pedido.id).with_for_update().execution_options(
+                populate_existing=True
+            )
+        por_id = {p.id: p for p in (await self.db.execute(query)).scalars().all()}
+        return [por_id[i] for i in ids if i in por_id]
 
     async def listar_pendentes(self) -> List[Pedido]:
         result = await self.db.execute(
@@ -75,7 +89,7 @@ class PedidoRepository:
             query = query.where(Pedido.prioridade == prioridade)
         if farmacia_id:
             query = query.where(Pedido.farmacia_id == farmacia_id)
-        query = query.order_by(Pedido.criado_em.desc()).offset(offset).limit(limite)
+        query = query.order_by(Pedido.criado_em.desc(), Pedido.id.desc()).offset(offset).limit(limite)
         result = await self.db.execute(query)
         return list(result.scalars().all())
 
@@ -123,101 +137,79 @@ class PedidoRepository:
         pedido_id: int,
         status: str,
         operacao: OperacaoTransicaoPedido,
-        drone_id: Optional[str] = None,
-        rota_id: Optional[int] = None,
-        despachado_em: Optional[datetime] = None,
-        estimativa_entrega_em: Optional[datetime] = None,
-    ):
-        pedido = await self.buscar_por_id(pedido_id)
-        if not pedido:
-            return
-        status_anterior = pedido.status
-        validar_transicao_pedido(status_anterior, status, operacao)
-
-        kwargs: dict = {"status": status}
-        if rota_id is not None:
-            kwargs["rota_id"] = rota_id
-        if status == "entregue":
-            kwargs["entregue_em"] = to_db_datetime(utc_now())
-        if status == "pendente":
-            kwargs["rota_id"] = None
-            kwargs["despachado_em"] = None
-            kwargs["estimativa_entrega_em"] = None
-        if status == "despachado":
-            kwargs["despachado_em"] = to_db_datetime(despachado_em or utc_now())
-        if estimativa_entrega_em is not None:
-            kwargs["estimativa_entrega_em"] = to_db_datetime(estimativa_entrega_em)
-        await self.db.execute(
-            update(Pedido).where(Pedido.id == pedido_id).values(**kwargs)
-        )
-        await self._rastrear(pedido_id, status_anterior, status,
-                             drone_id=drone_id, rota_id=rota_id)
-        if operacao not in (
-            OperacaoTransicaoPedido.TELEM_DESPACHO,
-            OperacaoTransicaoPedido.TELEM_EM_VOO,
-        ):
-            await self._emitir_evento_status(
-                pedido_id,
-                self._nome_evento_status(status),
-                status_de=status_anterior,
-                status_para=status,
-                drone_id=drone_id,
-                rota_id=rota_id,
-            )
+        **contexto,
+    ) -> None:
+        """Muda o status de um pedido. Ver `atualizar_status_lote`."""
+        await self.atualizar_status_lote([pedido_id], status, operacao, **contexto)
 
     async def atualizar_status_lote(
         self,
-        ids:      List[int],
+        ids:      Sequence[int],
         status:   str,
         operacao: OperacaoTransicaoPedido,
+        *,
         rota_id:  Optional[int] = None,
         drone_id: Optional[str] = None,
-        despachado_em: Optional[datetime] = None,
         estimativa_entrega_em: Optional[datetime] = None,
-    ):
-        pedidos_antes = await self.buscar_por_ids(ids)
-        status_map    = {p.id: p.status for p in pedidos_antes}
+        latitude:  Optional[float] = None,
+        longitude: Optional[float] = None,
+        observacao: Optional[str] = None,
+    ) -> None:
+        """
+        Único ponto de mudança de status: valida a transição, grava os horários,
+        registra a trilha e notifica os clientes em `/ws/pedidos`.
 
-        for p in pedidos_antes:
-            validar_transicao_pedido(p.status, status, operacao)
+        É tudo ou nada: se um dos pedidos não puder mudar, nenhum muda.
+        `latitude`/`longitude` são a posição do drone no evento, quando conhecida.
+        """
+        pedidos = await self.buscar_por_ids(ids, bloquear=True)
+        for pedido in pedidos:
+            validar_transicao_pedido(pedido.status, status, operacao)
 
-        kwargs: dict = {"status": status}
-        if rota_id is not None:
-            kwargs["rota_id"] = rota_id
-        if status == "entregue":
-            kwargs["entregue_em"] = to_db_datetime(utc_now())
-        if status == "pendente":
-            kwargs["rota_id"] = None
-            kwargs["despachado_em"] = None
-            kwargs["estimativa_entrega_em"] = None
-        if status == "despachado":
-            kwargs["despachado_em"] = to_db_datetime(despachado_em or utc_now())
-        if estimativa_entrega_em is not None:
-            kwargs["estimativa_entrega_em"] = to_db_datetime(estimativa_entrega_em)
+        agora = to_db_datetime(utc_now())
+        eventos = []
+        for pedido in pedidos:
+            status_anterior = pedido.status
+            rota_evento = rota_id if rota_id is not None else pedido.rota_id
 
-        await self.db.execute(
-            update(Pedido).where(Pedido.id.in_(ids)).values(**kwargs)
-        )
-        for pid in ids:
-            await self._rastrear(
-                pid,
-                status_map.get(pid, "desconhecido"),
-                status,
-                drone_id=drone_id,
-                rota_id=rota_id,
+            pedido.status = status
+            if rota_id is not None:
+                pedido.rota_id = rota_id
+            if estimativa_entrega_em is not None:
+                pedido.estimativa_entrega_em = to_db_datetime(estimativa_entrega_em)
+            if status == StatusPedido.DESPACHADO:
+                pedido.despachado_em = agora
+            elif status == StatusPedido.ENTREGUE:
+                pedido.entregue_em = agora
+            elif status == StatusPedido.PENDENTE:
+                pedido.rota_id = None
+                pedido.despachado_em = None
+                pedido.estimativa_entrega_em = None
+
+            self._rastrear(
+                pedido.id, status_anterior, status,
+                drone_id=drone_id, rota_id=rota_evento,
+                latitude=latitude, longitude=longitude, observacao=observacao,
             )
-            if operacao not in (
-                OperacaoTransicaoPedido.TELEM_DESPACHO,
-                OperacaoTransicaoPedido.TELEM_EM_VOO,
-            ):
-                await self._emitir_evento_status(
-                    pid,
-                    self._nome_evento_status(status),
-                    status_de=status_map.get(pid),
-                    status_para=status,
-                    drone_id=drone_id,
-                    rota_id=rota_id,
-                )
+            eventos.append((pedido.id, status_anterior, rota_evento, pedido.estimativa_entrega_em))
+
+        await self.db.flush()
+
+        for pedido_id, status_anterior, rota_evento, estimativa in eventos:
+            await self._emitir_evento_status(
+                pedido_id,
+                f"pedido_{status}",
+                status_de=status_anterior,
+                status_para=status,
+                drone_id=drone_id,
+                rota_id=rota_evento,
+                estimativa_entrega_em=estimativa,
+            )
+
+    async def atualizar_estimativa(self, pedido: Pedido, estimativa: datetime) -> None:
+        """Atualiza a previsão de entrega sem gerar evento nem trilha."""
+        pedido.estimativa_entrega_em = to_db_datetime(estimativa)
+        await self.db.flush()
 
     @staticmethod
     def _normalizar_campos_datetime(campos: dict) -> dict:
@@ -230,38 +222,23 @@ class PedidoRepository:
 
     # ── Rastreabilidade interna ───────────────────────────────────────────────
 
-    async def _rastrear(
+    def _rastrear(
         self,
         pedido_id:   int,
         status_de:   str,
         status_para: str,
-        drone_id:    Optional[str]   = None,
-        rota_id:     Optional[int]   = None,
-        latitude:    Optional[float] = None,
-        longitude:   Optional[float] = None,
-        observacao:  Optional[str]   = None,
-    ):
-        """Grava silenciosamente uma linha na tabela rastreabilidade_pedidos."""
-        try:
-            entry = RastreabilidadePedido(
-                pedido_id=pedido_id,
-                status_de=status_de,
-                status_para=status_para,
-                drone_id=drone_id,
-                rota_id=rota_id,
-                latitude=latitude,
-                longitude=longitude,
-                observacao=observacao,
-            )
-            self.db.add(entry)
-            await self.db.flush()
-        except Exception as exc:
-            # Rastreabilidade nunca deve bloquear a operação principal
-            log.warning(f"Falha ao registrar rastreabilidade pedido={pedido_id}: {exc}")
-
-    @staticmethod
-    def _nome_evento_status(status: str) -> str:
-        return f"pedido_{status}"
+        **detalhes,
+    ) -> None:
+        """
+        Acrescenta uma linha à trilha do pedido, na mesma transação da mudança:
+        ou as duas são gravadas, ou nenhuma.
+        """
+        self.db.add(RastreabilidadePedido(
+            pedido_id=pedido_id,
+            status_de=status_de,
+            status_para=status_para,
+            **detalhes,
+        ))
 
     async def _emitir_evento_status(
         self,
@@ -272,6 +249,7 @@ class PedidoRepository:
         status_para: Optional[str],
         drone_id: Optional[str] = None,
         rota_id: Optional[int] = None,
+        estimativa_entrega_em: Optional[datetime] = None,
     ) -> None:
         await manager.broadcast_evento_pedido(
             evento,
@@ -281,6 +259,7 @@ class PedidoRepository:
                 "status_para": status_para,
                 "drone_id": drone_id,
                 "rota_id": rota_id,
+                "estimativa_entrega_em": iso_utc(estimativa_entrega_em),
                 "timestamp": utc_now().isoformat(),
             },
         )

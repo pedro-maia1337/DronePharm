@@ -4,8 +4,8 @@
 # e para o Raspberry Pi.
 #
 # Modo controlado pela variável de ambiente CORS_MODE:
-#   CORS_MODE=development  → aceita qualquer origem  (padrão local)
-#   CORS_MODE=production   → aceita apenas ORIGENS_PRODUCAO
+#   CORS_MODE=development  → aceita localhost e endereços da rede local (padrão)
+#   CORS_MODE=production   → aceita apenas as origens de CORS_ORIGINS
 # =============================================================================
 
 import os
@@ -31,17 +31,6 @@ ORIGENS_PRODUCAO = [o.strip() for o in _ORIGINS_ENV.split(",") if o.strip()] or 
     "http://127.0.0.1:5173",
 ]
 
-ORIGENS_DEV = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://localhost:4000",
-    "http://127.0.0.1:4000",
-    "http://localhost:5173",
-    "http://127.0.0.1:5173",
-    "http://localhost:8080",
-    "http://127.0.0.1:8080",
-]
-
 ORIGENS_LOCAIS_REGEX = (
     r"^https?://("
     r"localhost|127\.0\.0\.1|0\.0\.0\.0|"
@@ -58,19 +47,15 @@ def configurar_cors(app: FastAPI) -> None:
 
     O modo é determinado pela variável de ambiente CORS_MODE
     (definida em config/settings.py):
-      - "development" → aceita qualquer origem
-      - "production"  → aceita apenas ORIGENS_PRODUCAO
-
-    Nunca passa modo_dev como parâmetro — o ambiente controla o
-    comportamento, eliminando o risco de subir em produção com CORS aberto.
+      - "development" → localhost e endereços da rede local, em qualquer porta
+      - "production"  → apenas ORIGENS_PRODUCAO
     """
-    modo_dev = (CORS_MODE != "production")
-    origens  = ORIGENS_DEV if modo_dev else ORIGENS_PRODUCAO
+    producao = CORS_MODE == "production"
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=origens,
-        allow_origin_regex=ORIGENS_LOCAIS_REGEX,
+        allow_origins=ORIGENS_PRODUCAO,
+        allow_origin_regex=None if producao else ORIGENS_LOCAIS_REGEX,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["*"],

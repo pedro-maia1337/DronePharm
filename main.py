@@ -11,12 +11,8 @@
 # Para iniciar o servidor FastAPI use server/app.py:
 #   uvicorn server.app:app --reload --host 0.0.0.0 --port 8000
 
-# Tests:
-    #pytest tests/test_suite_algoritmos.py
-    #pytest tests/test_suite_api.py
-    #pytest tests/test_suite_distancia.py
-    #pytest tests/test_suite_modelos.py
-    #pytest tests/test_pedido_estado_fase_a.py
+# Testes:
+#   pytest tests/
 # =============================================================================
 
 import asyncio
@@ -50,13 +46,9 @@ def sep(titulo: str = ""):
 
 async def carregar_dados(drone_id: str) -> tuple:
     """
-    Lê pedidos pendentes, drone disponível e depósito do Azure PostgreSQL.
+    Lê pedidos pendentes, drone disponível e depósito do banco.
     Retorna (pedidos_orm, drone_orm, deposito_orm).
     Encerra com sys.exit se o banco não tiver dados suficientes.
-
-    Nota: não altera cfg.DEPOSITO_* — as coordenadas do depósito são
-    retornadas como parte da tupla e passadas explicitamente ao pipeline,
-    evitando mutação de estado global.
     """
     from bd.database import AsyncSessionLocal, init_db, close_db
     from bd.repositories.pedido_repo import PedidoRepository
@@ -112,21 +104,15 @@ async def carregar_dados(drone_id: str) -> tuple:
 # PIPELINE
 # =============================================================================
 
-def executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=False, abrir_mapa=False):
+async def executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=False, abrir_mapa=False):
     """
     Executa Clarke-Wright + GA com os objetos carregados do banco.
-
-    As coordenadas do depósito são passadas explicitamente como parâmetro
-    para ClarkeWright e construir_matriz_distancias, sem escrever em
-    cfg.DEPOSITO_* — evita race condition se main.py for chamado
-    concorrentemente ou junto ao servidor FastAPI.
+    Não persiste rotas nem altera pedidos: serve para análise em linha de comando.
     """
     from models.pedido import Pedido, Coordenada
     from models.drone import Drone
-    from algorithms.distancia import construir_matriz_distancias
     from algorithms.clarke_wright import ClarkeWright
-    from algorithms.algoritmo_genetico import otimizar_todas_rotas
-    from constraints.verificador import Verificador
+    from algorithms.algoritmo_genetico import otimizar_rotas
 
     sep("DRONEPHARM — SISTEMA DE ROTEIRIZAÇÃO DE MEDICAMENTOS")
 
@@ -140,6 +126,7 @@ def executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=False, abrir
             prioridade=r.prioridade,
             descricao=r.descricao or "",
             janela_fim=r.janela_fim,
+            horario_pedido=r.criado_em,
         )
         for r in pedidos_orm
     ]
@@ -158,14 +145,10 @@ def executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=False, abrir
         print(f"  {p}")
 
     # ── Algoritmo ─────────────────────────────────────────────────────────
-    matriz       = construir_matriz_distancias(
-        pedidos, incluir_deposito=True, deposito=deposito_coord
-    )
-    pedidos_mapa = {i + 1: p for i, p in enumerate(pedidos)}
-    verificador  = Verificador(drone, pedidos, matriz)
-
     sep("FASE 1 — Clarke-Wright Savings")
-    cw       = ClarkeWright(drone, pedidos, deposito=deposito_coord)
+    cw       = ClarkeWright(
+        drone, pedidos, deposito=deposito_coord, deposito_nome=deposito.nome
+    )
     seqs_cw  = cw.resolver()
     rotas_cw = cw.para_objetos_rota(seqs_cw)
     custo_cw = sum(r.custo for r in rotas_cw)
@@ -175,7 +158,10 @@ def executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=False, abrir
     print(f"\n  Custo total CW: {custo_cw:.4f} | Voos: {len(seqs_cw)}")
 
     sep("FASE 2 — Algoritmo Genético")
-    seqs_ga  = otimizar_todas_rotas(seqs_cw, verificador, pedidos_mapa, matriz)
+    otimas   = otimizar_rotas(
+        seqs_cw, cw.verificador, cw.pedidos_mapa, cw.matriz, agora=cw.agora
+    )
+    seqs_ga  = [r.sequencia for r in otimas]
     rotas_ga = cw.para_objetos_rota(seqs_ga)
     custo_ga = sum(r.custo for r in rotas_ga)
     reducao  = (custo_cw - custo_ga) / custo_cw * 100 if custo_cw > 0 else 0
@@ -203,7 +189,7 @@ def executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=False, abrir
             caminho="output/mapa_rotas.html", abrir=abrir_mapa,
         )
         print(f"  ✓ Mapa gerado: {caminho}")
-        print(f"  ✓ Acesse também via API: GET /api/v1/mapa/rotas")
+        print("  ✓ Acesse também via API: GET /api/v1/mapa/rotas")
     except ImportError:
         print("  ⚠ Folium não instalado — instale com: pip install folium")
     except Exception as exc:
@@ -213,9 +199,7 @@ def executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=False, abrir
         sep("SIMULAÇÃO DE VOO — Rota 1")
         from simulation.simulador import SimuladorVoo
         rota_sim  = rotas_ga[0]
-        drone_sim = Drone(id="DP-SIM")
-        # SimuladorVoo.executar agora é async
-        asyncio.run(SimuladorVoo(drone_sim, rota_sim, vento_ms=3.0, verbose=True).executar())
+        await SimuladorVoo(drone, rota_sim, vento_ms=3.0).executar()
 
     sep()
     print("  Roteirização concluída com sucesso.")
@@ -233,7 +217,7 @@ async def main():
     abrir_mapa = "--mapa"    in sys.argv
 
     pedidos_orm, drone_orm, deposito = await carregar_dados(drone_id)
-    executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=simular, abrir_mapa=abrir_mapa)
+    await executar_pipeline(pedidos_orm, drone_orm, deposito, simular_voo=simular, abrir_mapa=abrir_mapa)
 
 
 if __name__ == "__main__":

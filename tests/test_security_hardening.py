@@ -124,7 +124,6 @@ class TestSecurityHardening:
 
         app = FastAPI()
         app.state.rate_limit_enabled = True
-        app.state.force_rate_limit_for_tests = True
         app.add_middleware(RateLimitMiddleware)
 
         @app.post("/api/v1/rotas/calcular")

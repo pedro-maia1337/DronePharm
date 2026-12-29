@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/middleware/logging_middleware.py
+# server/middleware/logging_middleware.py
 # Middleware de log de acesso — registra método, path, status e duração
 # de cada requisição recebida pelo servidor
 # =============================================================================

@@ -17,10 +17,7 @@ from models.drone import Drone, Telemetria, StatusDrone
 from models.pedido import Coordenada
 from models.rota import Rota
 from algorithms.distancia import haversine
-from config.settings import (
-    DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE,
-    DRONE_VELOCIDADE_MS, DRONE_BATERIA_MINIMA,
-)
+from config.settings import DRONE_VELOCIDADE_MS
 
 log = logging.getLogger(__name__)
 
@@ -117,7 +114,9 @@ class SimuladorVoo:
         self.intervalo_atualizacao_s = INTERVALO_TELEMETRIA_S
         self.callback_metricas = callback_metricas
 
-        self._pos_atual = Coordenada(DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE)
+        self._pos_atual = (
+            rota.waypoints[0].coordenada if rota.waypoints else Coordenada.deposito_padrao()
+        )
         self._log_telemetria: List[Telemetria] = []
         self._status: StatusSimulacao = "aguardando"
         self._pausado = asyncio.Event()

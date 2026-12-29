@@ -1,5 +1,5 @@
 # =============================================================================
-# servidor/routers/pedidos.py
+# server/routers/pedidos.py
 # CRUD completo de pedidos — /api/v1/pedidos
 # =============================================================================
 
@@ -14,15 +14,15 @@ from server.schemas.schemas import (
 from bd.database import get_db
 from bd.repositories.pedido_repo import PedidoRepository
 from bd.repositories.farmacia_repo import FarmaciaRepository
+from bd.repositories.rota_repo import RotaRepository
 from config.settings import ORQUESTRACAO_APOS_PEDIDO, PRIORIDADE_JANELA_H
-from server.services.orquestracao_pedido import tarefa_background_orquestrar_pedido
+from server.services import missao
+from server.services.orquestracao_pedido import executar_orquestracao_novo_pedido
 from server.services.pedido_tracking import obter_pedido_ativo
 from server.security.rest_auth import require_rest_admin, require_rest_write
 from server.utils.datetime_utils import utc_now
 from domain.pedido_estado import (
-    OperacaoTransicaoPedido,
-    StatusPedido,
-    TransicaoPedidoInvalidaError,
+    STATUS_TERMINAIS, OperacaoTransicaoPedido, StatusPedido, validar_transicao_pedido,
 )
 
 router = APIRouter()
@@ -71,7 +71,7 @@ async def criar_pedido(
         janela_fim=janela_fim,
     )
     if ORQUESTRACAO_APOS_PEDIDO:
-        background_tasks.add_task(tarefa_background_orquestrar_pedido, pedido.id)
+        background_tasks.add_task(executar_orquestracao_novo_pedido, pedido.id)
     return pedido
 
 
@@ -184,7 +184,7 @@ async def atualizar_pedido(
     pedido = await repo.buscar_por_id(pedido_id)
     if not pedido:
         raise HTTPException(status_code=404, detail=f"Pedido {pedido_id} não encontrado.")
-    if pedido.status in (StatusPedido.ENTREGUE, StatusPedido.CANCELADO, StatusPedido.FALHA):
+    if pedido.status in STATUS_TERMINAIS:
         raise HTTPException(
             status_code=409,
             detail=f"Pedidos com status '{pedido.status}' não podem ser modificados.",
@@ -202,7 +202,8 @@ async def atualizar_pedido(
     summary="Cancelar pedido",
     description=(
         "Cancela um pedido em `pendente` ou `calculado`. "
-        "Pedidos já despachados ou em voo não podem ser cancelados por este endpoint."
+        "Se ele já estava em uma rota calculada, a rota é abortada e os demais "
+        "pedidos voltam à fila. Pedidos despachados ou em voo não podem ser cancelados."
     ),
 )
 async def cancelar_pedido(
@@ -214,17 +215,14 @@ async def cancelar_pedido(
     pedido = await repo.buscar_por_id(pedido_id)
     if not pedido:
         raise HTTPException(status_code=404, detail=f"Pedido {pedido_id} não encontrado.")
-    if pedido.status in (StatusPedido.ENTREGUE, StatusPedido.CANCELADO):
-        raise HTTPException(status_code=409, detail=f"Pedido já está '{pedido.status}'.")
-    try:
-        await repo.atualizar_status(
-            pedido_id,
-            StatusPedido.CANCELADO,
-            operacao=OperacaoTransicaoPedido.API_CANCELAR,
+    resultado = await missao.cancelar_pedido(db, pedido)
+    mensagem = f"Pedido {pedido_id} cancelado."
+    if resultado["rota_abortada"] is not None:
+        mensagem += (
+            f" A rota {resultado['rota_abortada']} foi abortada e "
+            f"{len(resultado['pedidos_liberados'])} pedido(s) voltaram à fila."
         )
-    except TransicaoPedidoInvalidaError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"mensagem": f"Pedido {pedido_id} cancelado.", "pedido_id": pedido_id}
+    return {"mensagem": mensagem, "pedido_id": pedido_id, **resultado}
 
 
 @router.patch(
@@ -244,14 +242,10 @@ async def entregar_pedido(
     pedido = await repo.buscar_por_id(pedido_id)
     if not pedido:
         raise HTTPException(status_code=404, detail=f"Pedido {pedido_id} não encontrado.")
-    if pedido.status == StatusPedido.ENTREGUE:
-        raise HTTPException(status_code=409, detail="Pedido já está entregue.")
-    try:
-        await repo.atualizar_status(
-            pedido_id,
-            StatusPedido.ENTREGUE,
-            operacao=OperacaoTransicaoPedido.API_ENTREGAR,
-        )
-    except TransicaoPedidoInvalidaError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    operacao = OperacaoTransicaoPedido.API_ENTREGAR
+    validar_transicao_pedido(pedido.status, StatusPedido.ENTREGUE, operacao)
+    rota = await RotaRepository(db).buscar_por_id(pedido.rota_id) if pedido.rota_id else None
+    if rota is None:
+        raise HTTPException(status_code=409, detail=f"Pedido {pedido_id} não está em uma rota.")
+    await missao.registrar_entrega(db, rota=rota, pedido=pedido, operacao=operacao)
     return {"mensagem": f"Pedido {pedido_id} marcado como entregue.", "pedido_id": pedido_id}

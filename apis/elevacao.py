@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 import requests
 
+from config.settings import DRONE_ALTITUDE_VOO_M, DRONE_MARGEM_TERRENO_M
 from models.pedido import Coordenada
 
 log = logging.getLogger(__name__)
@@ -25,12 +26,8 @@ log = logging.getLogger(__name__)
 # URL base da API OpenTopoData com dataset SRTM 30m
 _BASE_URL  = "https://api.opentopodata.org/v1/srtm30m"
 _TIMEOUT_S = 10
-_CACHE_TTL = 3600 * 24   # Elevação não muda — cache de 24h
 _BATCH_MAX = 100          # Máximo de pontos por requisição
 
-# Altitude de fallback usada quando a API está indisponível.
-# Valor conservador para BH (≈ 850m de altitude média do terreno + 50m de margem).
-_ALTITUDE_FALLBACK_M = 50.0
 
 
 # =============================================================================
@@ -44,14 +41,6 @@ class DadosElevacao:
     longitude:  float
     altitude_m: float          # Altitude do terreno (metros acima do nível do mar)
     dataset:    str = "srtm30m"
-
-    def altitude_voo_segura(self, margem_m: float = 30.0) -> float:
-        """
-        Altitude mínima de voo segura acima deste ponto.
-        Adiciona margem de segurança sobre a altitude do terreno.
-        """
-        from config.settings import DRONE_ALTITUDE_VOO_M
-        return max(DRONE_ALTITUDE_VOO_M, self.altitude_m + margem_m)
 
 
 # =============================================================================
@@ -82,8 +71,7 @@ class ClienteElevacao:
         """
         Consulta a altitude de um único ponto.
         Usa cache para evitar requisições repetidas.
-        Retorna None se a API estiver indisponível — use altitude_voo_rota
-        para obter um valor seguro mesmo nesse caso.
+        Retorna None se a API estiver indisponível.
         """
         chave = f"{lat:.5f},{lon:.5f}"
         if chave in self._cache:
@@ -137,32 +125,29 @@ class ClienteElevacao:
         return resultados
 
     # ------------------------------------------------------------------
-    def altitude_maxima_rota(
-        self,
-        coordenadas: List[Coordenada],
-    ) -> float:
-        """
-        Retorna a altitude máxima do terreno ao longo de uma rota.
-        Usado para definir a altitude de voo mínima segura do trecho.
-        Retorna _ALTITUDE_FALLBACK_M se a API estiver indisponível.
-        """
-        dados     = self.consultar_lote(coordenadas)
-        altitudes = [d.altitude_m for d in dados if d is not None]
-        return max(altitudes, default=_ALTITUDE_FALLBACK_M)
-
     def altitude_voo_rota(
         self,
+        deposito: Coordenada,
         coordenadas: List[Coordenada],
-        margem_m: float = 30.0,
+        margem_m: float = DRONE_MARGEM_TERRENO_M,
     ) -> float:
         """
-        Altitude de voo segura para a rota completa.
-        Considera o ponto mais alto do terreno + margem.
-        Nunca retorna None — usa fallback se a API estiver indisponível.
+        Altitude de voo da rota, em metros **acima do depósito**.
+
+        O OpenTopoData devolve altitudes sobre o nível do mar, mas o MAVLink
+        (MAV_FRAME_GLOBAL_RELATIVE_ALT) e a telemetria usam altitude relativa ao
+        ponto de decolagem. Por isso só interessa o desnível entre o depósito e o
+        ponto mais alto. Considera os pontos de entrega, não o relevo entre eles.
+
+        Sem dados do depósito ou dos pontos, devolve DRONE_ALTITUDE_VOO_M.
         """
-        from config.settings import DRONE_ALTITUDE_VOO_M
-        alt_terreno = self.altitude_maxima_rota(coordenadas)
-        return max(DRONE_ALTITUDE_VOO_M, alt_terreno + margem_m)
+        base, *pontos = self.consultar_lote([deposito, *coordenadas])
+        altitudes = [p.altitude_m for p in pontos if p is not None]
+        if base is None or not altitudes:
+            log.warning("Relevo indisponível; usando altitude padrão de voo.")
+            return DRONE_ALTITUDE_VOO_M
+        desnivel = max(0.0, max(altitudes) - base.altitude_m)
+        return max(DRONE_ALTITUDE_VOO_M, desnivel + margem_m)
 
     # ------------------------------------------------------------------
     def _consultar_batch(
@@ -212,33 +197,7 @@ class ClienteElevacao:
 
 
 # =============================================================================
-# INSTÂNCIA GLOBAL — padrão defensivo (igual ao cliente_clima)
+# INSTÂNCIA GLOBAL
 # =============================================================================
-# A6: usa _criar_cliente() com try/except para que falhas de import ou de
-# inicialização não impeçam a aplicação de subir. Em caso de falha,
-# cliente_elevacao é None e os chamadores usam o fallback de altitude padrão.
-#
-# Uso: from apis.elevacao import cliente_elevacao
-#      if cliente_elevacao:
-#          alt = cliente_elevacao.altitude_voo_rota(coords)
-#      else:
-#          alt = DRONE_ALTITUDE_VOO_M  # fallback
 
-def _criar_cliente_elevacao() -> Optional[ClienteElevacao]:
-    """
-    Cria o ClienteElevacao de forma defensiva.
-    Retorna None se a inicialização falhar por qualquer motivo.
-    """
-    try:
-        cliente = ClienteElevacao()
-        log.debug("ClienteElevacao inicializado (OpenTopoData / SRTM30m)")
-        return cliente
-    except Exception as exc:
-        log.warning(
-            f"ClienteElevacao não pôde ser inicializado: {exc}\n"
-            "Altitude de voo padrão será usada (DRONE_ALTITUDE_VOO_M)."
-        )
-        return None
-
-
-cliente_elevacao: Optional[ClienteElevacao] = _criar_cliente_elevacao()
+cliente_elevacao = ClienteElevacao()

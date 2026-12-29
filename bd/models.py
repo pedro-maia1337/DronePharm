@@ -1,5 +1,5 @@
 # =============================================================================
-# banco/models.py
+# bd/models.py
 # Modelos ORM SQLAlchemy — todas as tabelas do DronePharm
 # =============================================================================
 
@@ -129,6 +129,8 @@ class Rota(Base):
     status:         Mapped[str]              = mapped_column(String(20), default="calculada")
     criada_em:      Mapped[datetime]         = mapped_column(DateTime, default=func.now())
     concluida_em:   Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Quantas vezes mais rápido que o real o voo é simulado; NULL = voo não simulado.
+    velocidade_simulacao: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
 
     drone:   Mapped["Drone"]        = relationship("Drone",  back_populates="rotas")
     pedidos: Mapped[List["Pedido"]] = relationship("Pedido", back_populates="rota",
@@ -157,6 +159,8 @@ class Telemetria(Base):
     bateria_pct:   Mapped[float] = mapped_column(Float, nullable=False)
     vento_ms:      Mapped[float] = mapped_column(Float, default=0.0)
     direcao_vento: Mapped[float] = mapped_column(Float, default=0.0)
+    # Proa do drone em graus (0 = norte). Nula quando a origem não informa.
+    direcao:       Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     status:        Mapped[str]   = mapped_column(String(20), default="em_voo")
     criado_em:     Mapped[datetime] = mapped_column(DateTime, default=func.now())
 

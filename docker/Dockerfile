@@ -8,16 +8,12 @@
 # ─────────────────────────────────────────────────────────────────────────────
 FROM python:3.11-slim AS builder
 
-# Compilador necessário apenas para o deap 1.4.1 (não tem wheel)
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /build
 
 COPY requirements.txt .
 
-# As demais dependências usam wheels prontos (dispensa GDAL, GEOS e PROJ aqui)
-RUN pip install --no-cache-dir --only-binary=:all: --no-binary=deap -r requirements.txt
+# Todas as dependências têm wheel: a imagem não precisa de compilador
+RUN pip install --no-cache-dir --only-binary=:all: -r requirements.txt
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -30,9 +26,6 @@ LABEL description="Sistema de roteirização inteligente para entrega de medicam
 LABEL version="2.0.0"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        libpq5 \
-        libgeos-dev \
-        libproj-dev \
         curl \
         wait-for-it \
     && rm -rf /var/lib/apt/lists/*

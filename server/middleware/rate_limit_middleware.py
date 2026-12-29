@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import os
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
@@ -75,10 +74,6 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         enabled = getattr(request.app.state, "rate_limit_enabled", RATE_LIMIT_ENABLED)
-        force_in_tests = getattr(request.app.state, "force_rate_limit_for_tests", False)
-        if "PYTEST_CURRENT_TEST" in os.environ and not force_in_tests:
-            enabled = False
-
         if not enabled:
             return await call_next(request)
 

@@ -1,63 +1,40 @@
 # =============================================================================
 # server/services/telemetria_pedidos.py
-# Fase C — despacho (calculado→despachado) e confirmação em voo (despachado→em_voo)
-# a partir da telemetria, com ETA aproximado para broadcast.
+# Efeito da telemetria sobre os pedidos da rota ativa do drone
+#
+# - Rota calculada + drone em movimento → a missão começou sem POST /despachar.
+# - `em_voo` indica o destino atual: um pedido por vez, na ordem da rota. O
+#   próximo só é promovido depois que o anterior é entregue.
+# - A previsão de entrega de cada pedido considera as paradas anteriores.
 # =============================================================================
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from algorithms.distancia import haversine
 from bd.repositories.pedido_repo import PedidoRepository
 from bd.repositories.rota_repo import RotaRepository
-from config.settings import VELOCIDADE_CONFIRMA_EM_VOO_MS
-from domain.pedido_estado import OperacaoTransicaoPedido, StatusPedido
-from bd.models import Pedido as PedidoORM
-from models.pedido import Coordenada
-from server.websocket.connection_manager import manager
-from server.utils.datetime_utils import utc_now
-from server.services.pedido_tracking import listar_pedidos_ativos_por_ids
-
-# Pedidos com entrega pendente (ETA no mapa / WS)
-STATUS_COM_ENTREGA_PENDENTE: Tuple[str, ...] = (
-    StatusPedido.DESPACHADO,
-    StatusPedido.EM_VOO,
+from config.settings import (
+    DRONE_VELOCIDADE_MS, VELOCIDADE_CONFIRMA_EM_VOO_MS,
 )
+from domain.pedido_estado import OperacaoTransicaoPedido, StatusPedido
+from server.services.eta import etas_na_rota_s
+from server.utils.datetime_utils import ensure_datetime_utc, utc_now
+
+log = logging.getLogger(__name__)
+
+# Só regrava a previsão quando ela muda mais que isto.
+_TOLERANCIA_ETA_S = 10
+_STATUS_FORA_DE_MISSAO = ("retornando", "carregando", "manutencao", "emergencia")
 
 
-def _por_id(pedidos: List[PedidoORM]) -> Dict[int, PedidoORM]:
-    return {p.id: p for p in pedidos}
-
-
-def _primeiro_na_rota_com_status(
-    rota_pedido_ids: List[int],
-    por_id: Dict[int, PedidoORM],
-    *statuses: str,
-) -> Optional[PedidoORM]:
-    for pid in rota_pedido_ids:
-        p = por_id.get(pid)
-        if p and p.status in statuses:
-            return p
-    return None
-
-
-def _estimar_eta_seg(
-    lat: float,
-    lon: float,
-    pedido_lat: float,
-    pedido_lon: float,
-    velocidade_ms: float,
-) -> int:
-    """Distância até o ponto de entrega / velocidade em solo (limite inferior)."""
-    d_km = haversine(
-        Coordenada(lat, lon),
-        Coordenada(pedido_lat, pedido_lon),
-    )
-    v_kmh = max(velocidade_ms * 3.6, 5.0)
-    return max(0, int((d_km / v_kmh) * 3600))
+def _em_movimento(velocidade_ms: float, status: str) -> bool:
+    if status == "em_voo":
+        return True
+    return velocidade_ms >= VELOCIDADE_CONFIRMA_EM_VOO_MS and status not in _STATUS_FORA_DE_MISSAO
 
 
 async def sincronizar_pedidos_apos_telemetria(
@@ -68,138 +45,78 @@ async def sincronizar_pedidos_apos_telemetria(
     longitude: float,
     velocidade_ms: float,
     status_payload: str,
+    velocidade_cruzeiro_ms: float = DRONE_VELOCIDADE_MS,
 ) -> Dict[str, Any]:
     """
-    Atualiza estados dos pedidos da rota ativa do drone e monta payload de tracking.
-
-    Retorna dicionário com pedido_ids, pedido_id principal, eta_seg e lista de eventos.
+    Atualiza os pedidos da rota ativa e devolve o destino atual da missão:
+    `pedido_id`, `status_missao`, `eta_seg` e `pedido_ids` ainda pendentes.
     """
-    rota_repo   = RotaRepository(db)
+    sem_missao = {"pedido_id": None, "pedido_ids": [], "eta_seg": None, "status_missao": None}
+    rota_repo = RotaRepository(db)
     pedido_repo = PedidoRepository(db)
 
     rota = await rota_repo.buscar_ativa_por_drone(drone_id)
-    if not rota or not rota.pedido_ids:
-        return {
-            "pedido_id": None,
-            "pedido_ids": [],
-            "eta_seg": None,
-            "eventos": [],
-            "pedidos_ativos": [],
-            "status_missao": None,
-        }
+    if rota is None or not rota.pedido_ids:
+        return sem_missao
 
-    pedidos = await pedido_repo.buscar_por_ids(list(rota.pedido_ids))
-    if not pedidos:
-        return {
-            "pedido_id": None,
-            "pedido_ids": [],
-            "eta_seg": None,
-            "eventos": [],
-            "pedidos_ativos": [],
-            "status_missao": None,
-        }
-
-    agora = utc_now()
-    eventos: List[Dict[str, Any]] = []
-
-    ids_calc = [p.id for p in pedidos if p.status == StatusPedido.CALCULADO]
-    if ids_calc:
+    em_movimento = _em_movimento(velocidade_ms, status_payload)
+    if rota.status == "calculada":
+        if not em_movimento:
+            return sem_missao   # drone parado não inicia uma rota que ninguém despachou
+        log.info("Rota %s iniciada pela telemetria do drone %s.", rota.id, drone_id)
+        await rota_repo.atualizar_status(rota.id, "em_execucao")
         await pedido_repo.atualizar_status_lote(
-            ids=ids_calc,
+            ids=rota.pedido_ids,
             status=StatusPedido.DESPACHADO,
             operacao=OperacaoTransicaoPedido.TELEM_DESPACHO,
             drone_id=drone_id,
             rota_id=rota.id,
-            despachado_em=agora,
         )
-        for pid in ids_calc:
-            eventos.append({"evento": "pedido_despachado", "pedido_id": pid, "drone_id": drone_id})
-            await manager.broadcast_evento_pedido(
-                "pedido_despachado",
-                {"pedido_id": pid, "drone_id": drone_id, "rota_id": rota.id},
-            )
-        pedidos = await pedido_repo.buscar_por_ids(list(rota.pedido_ids))
 
-    em_movimento = (
-        velocidade_ms >= VELOCIDADE_CONFIRMA_EM_VOO_MS
-        or status_payload in ("em_voo", "cruzando", "entrega")
+    pendentes = [
+        p for p in await pedido_repo.buscar_por_ids(rota.pedido_ids)
+        if p.status in (StatusPedido.DESPACHADO, StatusPedido.EM_VOO)
+    ]
+    if not pendentes:
+        return sem_missao
+
+    # Parado em uma entrega, a velocidade instantânea é zero: usa a de cruzeiro.
+    velocidade = (
+        velocidade_ms if velocidade_ms >= VELOCIDADE_CONFIRMA_EM_VOO_MS
+        else velocidade_cruzeiro_ms
     )
-    eta_seg: Optional[int] = None
-    por_id = _por_id(pedidos)
-    primeiro_desp = _primeiro_na_rota_com_status(
-        list(rota.pedido_ids), por_id, StatusPedido.DESPACHADO
-    )
-    if primeiro_desp is not None and em_movimento:
-        eta_seg = _estimar_eta_seg(
-            latitude, longitude,
-            primeiro_desp.latitude, primeiro_desp.longitude,
-            velocidade_ms,
-        )
-        est = agora + timedelta(seconds=eta_seg or 0)
+    ritmo = rota.velocidade_simulacao or 1.0   # previsão em tempo de relógio
+    agora = utc_now()
+    previsoes = {
+        pedido_id: agora + timedelta(seconds=eta / ritmo)
+        for pedido_id, eta in etas_na_rota_s(latitude, longitude, pendentes, velocidade).items()
+    }
+
+    atual = next((p for p in pendentes if p.status == StatusPedido.EM_VOO), None)
+    if atual is None and em_movimento:
+        atual = pendentes[0]
         await pedido_repo.atualizar_status_lote(
-            ids=[primeiro_desp.id],
+            ids=[atual.id],
             status=StatusPedido.EM_VOO,
             operacao=OperacaoTransicaoPedido.TELEM_EM_VOO,
             drone_id=drone_id,
             rota_id=rota.id,
-            estimativa_entrega_em=est,
+            estimativa_entrega_em=previsoes[atual.id],
+            latitude=latitude,
+            longitude=longitude,
         )
-        eventos.append(
-            {"evento": "pedido_em_voo", "pedido_id": primeiro_desp.id, "drone_id": drone_id}
-        )
-        await manager.broadcast_evento_pedido(
-            "pedido_em_voo",
-            {
-                "pedido_id": primeiro_desp.id,
-                "drone_id": drone_id,
-                "rota_id": rota.id,
-                "eta_seg": eta_seg,
-            },
-        )
-        pedidos = await pedido_repo.buscar_por_ids(list(rota.pedido_ids))
-        por_id = _por_id(pedidos)
+    atual = atual or pendentes[0]
 
-    p_ids = [p.id for p in pedidos if p.status in STATUS_COM_ENTREGA_PENDENTE]
-    if p_ids and eta_seg is None:
-        alvo_eta = _primeiro_na_rota_com_status(
-            list(rota.pedido_ids), por_id,
-            StatusPedido.DESPACHADO, StatusPedido.EM_VOO,
-        )
-        if alvo_eta:
-            eta_seg = _estimar_eta_seg(
-                latitude, longitude,
-                alvo_eta.latitude, alvo_eta.longitude,
-                velocidade_ms,
-            )
-
-    try:
-        pedidos_ativos = await listar_pedidos_ativos_por_ids(db, rota.pedido_ids)
-    except Exception:
-        pedidos_ativos = []
-    pedido_principal = next(
-        (
-            item["pedido_id"]
-            for item in pedidos_ativos
-            if item["status"] == StatusPedido.EM_VOO
-        ),
-        None,
-    )
-    if pedido_principal is None and pedidos_ativos:
-        pedido_principal = pedidos_ativos[0]["pedido_id"]
-    status_missao = next(
-        (
-            item["status"]
-            for item in pedidos_ativos
-            if item["pedido_id"] == pedido_principal
-        ),
-        None,
-    )
+    for pedido in pendentes:
+        anterior = pedido.estimativa_entrega_em
+        if anterior is None or abs(
+            (previsoes[pedido.id] - ensure_datetime_utc(anterior)).total_seconds()
+        ) > _TOLERANCIA_ETA_S:
+            await pedido_repo.atualizar_estimativa(pedido, previsoes[pedido.id])
 
     return {
-        "pedido_ids": p_ids,
-        "pedido_id": pedido_principal,
-        "eta_seg": eta_seg,
-        "eventos": eventos,
-        "pedidos_ativos": pedidos_ativos,
-        "status_missao": status_missao,
+        "pedido_id": atual.id,
+        "pedido_ids": [p.id for p in pendentes],
+        "eta_seg": max(0, int((previsoes[atual.id] - agora).total_seconds())),
+        "status_missao": atual.status,
     }

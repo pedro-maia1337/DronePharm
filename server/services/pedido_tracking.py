@@ -1,17 +1,20 @@
+# =============================================================================
+# server/services/pedido_tracking.py
+# Acompanhamento de um pedido ativo: rota, drone, posição e previsão
+# =============================================================================
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from algorithms.distancia import haversine
 from bd.repositories.drone_repo import DroneRepository
 from bd.repositories.pedido_repo import PedidoRepository
 from bd.repositories.rota_repo import RotaRepository
 from bd.repositories.telemetria_repo import TelemetriaRepository
 from domain.pedido_estado import StatusPedido
-from models.pedido import Coordenada
+from server.services.eta import eta_direto_s
 from server.utils.datetime_utils import ensure_datetime_utc, utc_now
 
 STATUS_PEDIDOS_ATIVOS_TRACKING: Sequence[str] = (
@@ -34,27 +37,6 @@ def _tempo_restante_seg(
     if estimativa_entrega_em is None:
         return None
     return max(0, int((ensure_datetime_utc(estimativa_entrega_em) - agora).total_seconds()))
-
-
-def _eta_por_posicao(
-    *,
-    latitude_atual: Optional[float],
-    longitude_atual: Optional[float],
-    destino_latitude: float,
-    destino_longitude: float,
-    velocidade_ms: Optional[float],
-) -> Optional[int]:
-    if latitude_atual is None or longitude_atual is None:
-        return None
-    velocidade_ms = velocidade_ms or 0.0
-    if velocidade_ms <= 0:
-        return None
-    distancia_km = haversine(
-        Coordenada(latitude_atual, longitude_atual),
-        Coordenada(destino_latitude, destino_longitude),
-    )
-    velocidade_kmh = max(velocidade_ms * 3.6, 5.0)
-    return max(0, int((distancia_km / velocidade_kmh) * 3600))
 
 
 def montar_payload_pedido_ativo(
@@ -85,12 +67,8 @@ def montar_payload_pedido_ativo(
 
     tempo_restante_seg = _tempo_restante_seg(pedido.estimativa_entrega_em, agora)
     if tempo_restante_seg is None:
-        tempo_restante_seg = _eta_por_posicao(
-            latitude_atual=latitude_atual,
-            longitude_atual=longitude_atual,
-            destino_latitude=pedido.latitude,
-            destino_longitude=pedido.longitude,
-            velocidade_ms=velocidade_ms,
+        tempo_restante_seg = eta_direto_s(
+            latitude_atual, longitude_atual, pedido.latitude, pedido.longitude, velocidade_ms
         )
 
     return {
@@ -139,46 +117,3 @@ async def obter_pedido_ativo(db: AsyncSession, pedido_id: int) -> Optional[Dict[
         drone=drone,
         telemetria=telemetria,
     )
-
-
-async def listar_pedidos_ativos_por_ids(
-    db: AsyncSession,
-    pedido_ids: Sequence[int],
-) -> List[Dict[str, Any]]:
-    if not pedido_ids:
-        return []
-
-    pedido_repo = PedidoRepository(db)
-    rota_repo = RotaRepository(db)
-    drone_repo = DroneRepository(db)
-    telemetria_repo = TelemetriaRepository(db)
-
-    pedidos = await pedido_repo.buscar_por_ids(list(pedido_ids))
-    ativos = [p for p in pedidos if p.status in STATUS_PEDIDOS_ATIVOS_TRACKING]
-    if not ativos:
-        return []
-
-    rota_ids = {p.rota_id for p in ativos if p.rota_id is not None}
-    rotas = {
-        rota_id: await rota_repo.buscar_por_id(rota_id)
-        for rota_id in rota_ids
-    }
-    drone_ids = {rota.drone_id for rota in rotas.values() if rota is not None}
-    drones = {
-        drone_id: await drone_repo.buscar_por_id(drone_id)
-        for drone_id in drone_ids
-    }
-    telemetrias = {
-        drone_id: await telemetria_repo.buscar_ultima(drone_id)
-        for drone_id in drone_ids
-    }
-
-    return [
-        montar_payload_pedido_ativo(
-            pedido,
-            rota=rotas.get(pedido.rota_id),
-            drone=drones.get(rotas[pedido.rota_id].drone_id) if pedido.rota_id in rotas and rotas[pedido.rota_id] else None,
-            telemetria=telemetrias.get(rotas[pedido.rota_id].drone_id) if pedido.rota_id in rotas and rotas[pedido.rota_id] else None,
-        )
-        for pedido in ativos
-    ]

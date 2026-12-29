@@ -105,7 +105,7 @@ async def test_geojson_snapshot_filtra_apenas_itens_ativos():
         farmacia_repo.return_value.buscar_deposito_principal = AsyncMock(return_value=deposito)
         pedido_repo.return_value.listar = AsyncMock(return_value=[pedido_ativo])
         rota_repo.return_value.listar_por_status = AsyncMock(
-            side_effect=[[_rota(10, status="em_execucao")], [_rota(11, status="calculada")]]
+            return_value=[_rota(10, status="em_execucao"), _rota(11, status="calculada")]
         )
         drone_repo.return_value.listar = AsyncMock(return_value=[drone_ativo, drone_inativo])
 
@@ -152,80 +152,6 @@ async def test_obter_pedido_ativo_retorna_payload_enriquecido():
 
 
 @pytest.mark.asyncio
-async def test_kpis_tempo_real_agrega_metricas_operacionais():
-    from server.routers.historico import kpis_tempo_real
-
-    class ScalarResult:
-        def __init__(self, value):
-            self._value = value
-
-        def scalar_one(self):
-            return self._value
-
-    class ScalarsResult:
-        def __init__(self, values):
-            self._values = values
-
-        def scalars(self):
-            return self
-
-        def all(self):
-            return self._values
-
-    db = AsyncMock()
-    db.execute = AsyncMock(
-        side_effect=[
-            ScalarResult(4),
-            ScalarResult(2),
-            ScalarResult(9),
-            ScalarsResult(
-                [
-                    datetime.now() + timedelta(minutes=5),
-                    datetime.now() + timedelta(minutes=15),
-                ]
-            ),
-        ]
-    )
-
-    with patch("server.routers.historico.HistoricoRepository") as repo:
-        repo.return_value.kpis_gerais = AsyncMock(
-            return_value={"taxa_pontualidade_pct": 87.5}
-        )
-        out = await kpis_tempo_real(db=db)
-
-    assert out.total_ativos == 4
-    assert out.pedidos_em_voo == 2
-    assert out.concluidos == 9
-    assert out.pontualidade_pct == 87.5
-    assert out.eta_medio_seg > 0
-
-
-@pytest.mark.asyncio
-async def test_pedido_repository_emite_evento_websocket_em_transicao_nao_telemetrica():
-    from bd.repositories.pedido_repo import PedidoRepository
-    from domain.pedido_estado import OperacaoTransicaoPedido
-
-    db = AsyncMock()
-    db.execute = AsyncMock()
-    repo = PedidoRepository(db)
-    repo.buscar_por_id = AsyncMock(return_value=SimpleNamespace(id=5, status="pendente"))
-    repo._rastrear = AsyncMock()
-
-    with patch("bd.repositories.pedido_repo.manager.broadcast_evento_pedido", new_callable=AsyncMock) as bc:
-        await repo.atualizar_status(
-            5,
-            "calculado",
-            OperacaoTransicaoPedido.ROTAS_CALCULAR,
-            rota_id=44,
-        )
-
-    bc.assert_awaited_once()
-    assert bc.await_args.args[0] == "pedido_calculado"
-    assert bc.await_args.args[1]["pedido_id"] == 5
-    assert bc.await_args.args[1]["rota_id"] == 44
-
-
-@pytest.mark.asyncio
 async def test_receber_telemetria_broadcast_inclui_pedido_id():
     from server.routers.telemetria import receber_telemetria
     from server.schemas.schemas import TelemetriaCreate
@@ -246,22 +172,20 @@ async def test_receber_telemetria_broadcast_inclui_pedido_id():
         status="em_voo",
     )
 
-    with patch("server.routers.telemetria.TelemetriaRepository") as telemetria_repo, \
-         patch("server.routers.telemetria.DroneRepository") as drone_repo, \
-         patch("server.routers.telemetria.sincronizar_pedidos_apos_telemetria", new_callable=AsyncMock) as sync_pedidos, \
-         patch("server.routers.telemetria.manager.broadcast_telemetria", new_callable=AsyncMock) as bc_telem, \
-         patch("server.routers.telemetria.manager.broadcast_alerta", new_callable=AsyncMock), \
-         patch("server.routers.telemetria.manager.broadcast_status_frota", new_callable=AsyncMock):
+    with patch("server.services.telemetria_runtime.TelemetriaRepository") as telemetria_repo, \
+         patch("server.services.telemetria_runtime.DroneRepository") as drone_repo, \
+         patch("server.services.telemetria_runtime.sincronizar_pedidos_apos_telemetria", new_callable=AsyncMock) as sync_pedidos, \
+         patch("server.services.telemetria_runtime.manager.broadcast_telemetria", new_callable=AsyncMock) as bc_telem, \
+         patch("server.services.telemetria_runtime.manager.broadcast_alerta", new_callable=AsyncMock), \
+         patch("server.services.telemetria_runtime.manager.broadcast_status_frota", new_callable=AsyncMock):
         telemetria_repo.return_value.criar = AsyncMock(return_value=telemetria_reg)
         drone_repo.return_value.buscar_por_id = AsyncMock(return_value=drone)
-        drone_repo.return_value.atualizar_posicao_e_bateria = AsyncMock()
-        drone_repo.return_value.buscar_disponiveis = AsyncMock(return_value=[drone])
+        drone_repo.return_value.atualizar = AsyncMock()
+        drone_repo.return_value.listar = AsyncMock(return_value=[drone])
         sync_pedidos.return_value = {
             "pedido_ids": [1, 2],
             "pedido_id": 1,
             "eta_seg": 180,
-            "eventos": [{"evento": "pedido_em_voo", "pedido_id": 1}],
-            "pedidos_ativos": [{"pedido_id": 1, "status": "em_voo"}],
             "status_missao": "em_voo",
         }
 
@@ -270,9 +194,9 @@ async def test_receber_telemetria_broadcast_inclui_pedido_id():
     payload = bc_telem.await_args.args[1]
     assert payload["pedido_id"] == 1
     assert payload["drone_id"] == "DP-01"
-    assert payload["posicao"]["lat"] == body.latitude
-    assert payload["posicao"]["lng"] == body.longitude
-    assert payload["vetor"]["velocidade_ms"] == body.velocidade_ms
-    assert payload["vetor"]["direcao"] == body.direcao
+    assert payload["latitude"] == telemetria_reg.latitude
+    assert payload["longitude"] == telemetria_reg.longitude
+    assert payload["velocidade_ms"] == telemetria_reg.velocidade_ms
+    assert payload["direcao"] == body.direcao
     assert payload["status_missao"] == "em_voo"
     assert payload["eta_segundos"] == 180

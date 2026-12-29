@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from server.schemas.schemas import (
     DroneCreate,
+    DroneListResponse,
     DroneUpdate,
     DroneResponse,
     StatusDroneEnum,
@@ -41,6 +42,7 @@ async def cadastrar_drone(
 
 @router.get(
     "/",
+    response_model=DroneListResponse,
     summary="Listar drones",
     description="Retorna todos os drones. Filtre por `status` para ver so os disponiveis.",
 )
@@ -58,6 +60,7 @@ async def listar_drones(
 
 @router.get(
     "/disponiveis",
+    response_model=DroneListResponse,
     summary="Listar drones disponiveis",
     description="Retorna drones com status 'aguardando', ordenados por maior bateria.",
 )
@@ -114,7 +117,7 @@ async def atualizar_bateria(
     drone = await repo.buscar_por_id(drone_id)
     if not drone:
         raise HTTPException(status_code=404, detail=f"Drone '{drone_id}' nao encontrado.")
-    await repo.atualizar_bateria(drone_id, bateria_pct)
+    await repo.atualizar(drone_id, bateria_pct=bateria_pct)
     return {"drone_id": drone_id, "bateria_pct": bateria_pct, "mensagem": "Bateria atualizada."}
 
 

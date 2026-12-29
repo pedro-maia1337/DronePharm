@@ -8,7 +8,6 @@ import math
 import numpy as np
 from typing import List, Optional
 from models.pedido import Coordenada, Pedido
-from config.settings import DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE
 
 # Raio médio da Terra em km
 _RAIO_TERRA_KM = 6371.0
@@ -82,8 +81,7 @@ def haversine_vetorizado(
 
 def distancia_deposito(pedido: Pedido) -> float:
     """Distância do depósito central até o ponto de entrega do pedido (km)."""
-    deposito = Coordenada(DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE)
-    return haversine(deposito, pedido.coordenada)
+    return haversine(Coordenada.deposito_padrao(), pedido.coordenada)
 
 
 def distancia_entre_pedidos(p1: Pedido, p2: Pedido) -> float:
@@ -113,9 +111,7 @@ def construir_matriz_distancias(
     ----------
     pedidos          : lista de Pedido
     incluir_deposito : se True, índice 0 = depósito
-    deposito         : Coordenada do depósito. Se None, lê de settings.
-                       Passar explicitamente evita dependência de estado global
-                       e elimina race condition em requisições concorrentes.
+    deposito         : Coordenada do depósito. Se None, usa o padrão de settings.
 
     Retorna
     -------
@@ -128,7 +124,7 @@ def construir_matriz_distancias(
     >>> mat[0][1]   # distância depósito → pedido 0
     >>> mat[1][2]   # distância pedido 0 → pedido 1
     """
-    dep = deposito or Coordenada(DEPOSITO_LATITUDE, DEPOSITO_LONGITUDE)
+    dep = deposito or Coordenada.deposito_padrao()
 
     if incluir_deposito:
         coords = [dep] + [p.coordenada for p in pedidos]
@@ -180,37 +176,6 @@ def distancia_rota(
     # Usa indexação NumPy direta em vez de loop Python
     rota_completa = np.array([0] + list(sequencia) + [0], dtype=np.intp)
     return float(matriz[rota_completa[:-1], rota_completa[1:]].sum())
-
-
-def distancia_parcial_rota(
-    sequencia: List[int],
-    matriz: np.ndarray,
-    ate_indice: int,
-) -> float:
-    """
-    Calcula a distância acumulada da rota até o pedido na posição `ate_indice`
-    (inclusive), partindo do depósito.
-
-    Usado por penalidade_prioridade para calcular o tempo estimado de chegada
-    a cada pedido individualmente (tempo prefixo), em vez do tempo total da rota.
-
-    Parâmetros
-    ----------
-    sequencia   : sequência completa da rota (índices 1-based, sem depósito)
-    matriz      : matriz de distâncias
-    ate_indice  : posição na sequência (0-based) até onde somar
-
-    Retorna
-    -------
-    float : distância parcial em km (depósito → seq[0] → ... → seq[ate_indice])
-    """
-    if not sequencia or ate_indice < 0:
-        return 0.0
-
-    ate_indice = min(ate_indice, len(sequencia) - 1)
-    prefixo = [0] + list(sequencia[: ate_indice + 1])
-    idxs = np.array(prefixo, dtype=np.intp)
-    return float(matriz[idxs[:-1], idxs[1:]].sum())
 
 
 def saving(

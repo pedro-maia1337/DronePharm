@@ -1,3 +1,7 @@
+# =============================================================================
+# bd/repositories/telemetria_repo.py
+# =============================================================================
+
 from typing import Dict, List, Optional, Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession

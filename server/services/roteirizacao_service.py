@@ -1,58 +1,141 @@
 # =============================================================================
 # server/services/roteirizacao_service.py
 # Núcleo de roteirização (Clarke-Wright + GA) compartilhado pelo router e pela
-# orquestração automática pós-criação de pedido (Fase B).
+# orquestração automática pós-criação de pedido.
 # =============================================================================
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import List, Optional
+from datetime import datetime
+from typing import Any, List, Optional
 
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from server.schemas.schemas import RoteirizarResponse, RotaResponse, WaypointResponse
-from bd.repositories.pedido_repo import PedidoRepository
-from bd.repositories.drone_repo import DroneRepository
-from bd.repositories.rota_repo import RotaRepository
-from bd.repositories.farmacia_repo import FarmaciaRepository
-
-from models.pedido import Pedido as PedidoModel, Coordenada
-from models.drone import Drone as DroneModel
-from algorithms.distancia import construir_matriz_distancias
+from algorithms.algoritmo_genetico import otimizar_rotas
 from algorithms.clarke_wright import ClarkeWright
-from algorithms.algoritmo_genetico import otimizar_todas_rotas
-from algorithms.custo import calcular_custo_detalhado
-from constraints.verificador import Verificador
 from apis.clima import cliente_clima
 from apis.elevacao import cliente_elevacao
-from config.settings import DRONE_ALTITUDE_VOO_M
+from bd.repositories.drone_repo import DroneRepository
+from bd.repositories.farmacia_repo import FarmaciaRepository
+from bd.repositories.pedido_repo import PedidoRepository
+from bd.repositories.rota_repo import RotaRepository
+from config.settings import DRONE_ALTITUDE_VOO_M, VENTO_MAX_OPERACIONAL_MS
 from domain.pedido_estado import OperacaoTransicaoPedido, StatusPedido
+from models.drone import Drone as DroneModel
+from models.pedido import Coordenada, Pedido as PedidoModel
+from models.rota import Rota as RotaModel
+from server.schemas.schemas import (
+    PedidoNaoAtendido, RotaResponse, RoteirizarResponse, WaypointResponse,
+)
 from server.utils.datetime_utils import utc_now
 
 log = logging.getLogger(__name__)
 
-_STATUS_BLOQUEADOS_REPLANEJAMENTO = frozenset({"em_voo", "retornando"})
+_STATUS_EM_MISSAO = frozenset({"em_voo", "retornando"})
 
 
-async def _calcular_altitude_voo_segura(coords_todos: List[Coordenada]) -> float:
-    if cliente_elevacao is None:
-        log.warning(
-            "Cliente de elevacao indisponivel; usando altitude padrao de %.1fm.",
-            DRONE_ALTITUDE_VOO_M,
+# =============================================================================
+# ETAPAS
+# =============================================================================
+
+async def _obter_vento_ms(vento_informado: Optional[float], deposito: Coordenada) -> float:
+    """
+    Vento usado no cálculo: o informado pelo operador ou o do OpenWeatherMap.
+
+    Levanta 422 quando as condições impedem o voo, qualquer que seja a origem.
+    """
+    if vento_informado is not None:
+        if vento_informado > VENTO_MAX_OPERACIONAL_MS:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Vento de {vento_informado:.1f} m/s acima do limite operacional "
+                    f"({VENTO_MAX_OPERACIONAL_MS:.0f} m/s)."
+                ),
+            )
+        return vento_informado
+
+    if cliente_clima is None:
+        log.warning("Clima não configurado; rota calculada sem considerar o vento.")
+        return 0.0
+
+    clima = await asyncio.to_thread(
+        cliente_clima.consultar, deposito.latitude, deposito.longitude
+    )
+    if clima is None:
+        log.warning("Clima indisponível; rota calculada sem considerar o vento.")
+        return 0.0
+    if not clima.operacional:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Condições climáticas impedem o voo. {clima.resumo}",
         )
-        return DRONE_ALTITUDE_VOO_M
+    return clima.vento_ms
+
+
+async def _obter_altitude_voo_m(deposito: Coordenada, destinos: List[Coordenada]) -> float:
     try:
-        return await asyncio.to_thread(cliente_elevacao.altitude_voo_rota, coords_todos)
+        return await asyncio.to_thread(cliente_elevacao.altitude_voo_rota, deposito, destinos)
     except Exception as exc:
-        log.warning(
-            "Falha ao calcular altitude via OpenTopoData (%s); usando altitude padrao de %.1fm.",
-            exc,
-            DRONE_ALTITUDE_VOO_M,
-        )
+        log.warning("Falha ao consultar o relevo (%s); usando altitude padrão.", exc)
         return DRONE_ALTITUDE_VOO_M
 
+
+def _otimizar(
+    drone: DroneModel,
+    pedidos: List[PedidoModel],
+    vento_ms: float,
+    deposito: Coordenada,
+    deposito_nome: str,
+    altitude_voo_m: float,
+    agora: datetime,
+) -> List[RotaModel]:
+    """Clarke-Wright + GA. Só CPU, sem banco: roda em uma thread separada."""
+    cw = ClarkeWright(
+        drone, pedidos, vento_ms=vento_ms, deposito=deposito,
+        deposito_nome=deposito_nome, altitude_voo_m=altitude_voo_m, agora=agora,
+    )
+    resultados = otimizar_rotas(
+        cw.resolver(), cw.verificador, cw.pedidos_mapa, cw.matriz, vento_ms, agora=agora
+    )
+    rotas = cw.para_objetos_rota([r.sequencia for r in resultados])
+    for rota, resultado in zip(rotas, resultados):
+        rota.geracoes_ga = resultado.geracoes
+    return rotas
+
+
+async def _persistir_rota(db: AsyncSession, drone_id: str, rota: RotaModel) -> RotaResponse:
+    pedido_ids = [p.id for p in rota.pedidos]
+    waypoints = [WaypointResponse(**wp) for wp in rota.para_mavlink()]
+    registro = await RotaRepository(db).criar(
+        drone_id=drone_id,
+        pedido_ids=pedido_ids,
+        waypoints=[wp.model_dump() for wp in waypoints],
+        metricas={
+            "distancia_km": rota.distancia_total_km,
+            "tempo_min":    round(rota.tempo_total_min, 2),
+            "energia_wh":   rota.energia_wh,
+            "carga_kg":     round(rota.carga_total_kg, 3),
+            "custo_total":  rota.custo,
+        },
+        viavel=rota.viavel,
+        geracoes_ga=rota.geracoes_ga,
+    )
+    await PedidoRepository(db).atualizar_status_lote(
+        ids=pedido_ids,
+        status=StatusPedido.CALCULADO,
+        operacao=OperacaoTransicaoPedido.ROTAS_CALCULAR,
+        rota_id=registro.id,
+        drone_id=drone_id,
+    )
+    return RotaResponse.de_orm(registro)
+
+
+# =============================================================================
+# PIPELINE
+# =============================================================================
 
 async def calcular_rotas_para_pedidos(
     db: AsyncSession,
@@ -63,19 +146,29 @@ async def calcular_rotas_para_pedidos(
     vento_ms: Optional[float] = None,
 ) -> RoteirizarResponse:
     """
-    Executa o pipeline Clarke-Wright + GA e persiste rotas/pedidos.
-    Levanta HTTPException nos mesmos casos do endpoint POST /rotas/calcular.
-    """
-    pedido_repo   = PedidoRepository(db)
-    drone_repo    = DroneRepository(db)
-    rota_repo     = RotaRepository(db)
-    farmacia_repo = FarmaciaRepository(db)
+    Calcula e persiste as rotas dos pedidos pendentes para um drone.
 
-    if pedido_ids:
-        registros = await pedido_repo.buscar_por_ids(pedido_ids)
-        registros = [r for r in registros if r.status == StatusPedido.PENDENTE]
-    else:
+    `pedido_ids=None` considera todos os pendentes. Pedidos que o drone não
+    consegue atender (peso ou distância) continuam pendentes e são listados em
+    `pedidos_nao_atendidos`. Rotas que apenas estouram o prazo de um urgente são
+    mantidas com `viavel=False`: entregar atrasado é melhor que não entregar.
+    """
+    pedido_repo = PedidoRepository(db)
+    nao_atendidos: List[PedidoNaoAtendido] = []
+
+    if pedido_ids is None:
         registros = await pedido_repo.listar_pendentes()
+    else:
+        encontrados = await pedido_repo.buscar_por_ids(pedido_ids)
+        registros = [r for r in encontrados if r.status == StatusPedido.PENDENTE]
+        nao_atendidos += [
+            PedidoNaoAtendido(pedido_id=r.id, motivo=f"Pedido está '{r.status}'.")
+            for r in encontrados if r.status != StatusPedido.PENDENTE
+        ]
+        ausentes = sorted(set(pedido_ids) - {r.id for r in encontrados})
+        nao_atendidos += [
+            PedidoNaoAtendido(pedido_id=i, motivo="Pedido não encontrado.") for i in ausentes
+        ]
 
     if not registros:
         raise HTTPException(
@@ -83,41 +176,26 @@ async def calcular_rotas_para_pedidos(
             detail="Nenhum pedido pendente encontrado. Crie pedidos antes de calcular rotas.",
         )
 
-    drone_orm = await drone_repo.buscar_por_id(drone_id)
-    if not drone_orm:
-        raise HTTPException(status_code=404, detail=f"Drone '{drone_id}' não encontrado.")
-    if drone_orm.status in _STATUS_BLOQUEADOS_REPLANEJAMENTO:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Drone '{drone_id}' está '{drone_orm.status}' e não pode "
-                "receber recálculo enquanto houver missão ativa."
-            ),
-        )
-    if drone_orm.status not in ("aguardando",) and not forcar_recalc:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Drone '{drone_id}' está '{drone_orm.status}'. Use forcar_recalc=true para forçar.",
-        )
+    drone_orm = await DroneRepository(db).buscar_por_id(drone_id)
+    _validar_drone_para_calculo(drone_orm, drone_id, forcar_recalc)
 
-    deposito = await farmacia_repo.buscar_deposito_principal()
-    if not deposito:
+    deposito_orm = await FarmaciaRepository(db).buscar_deposito_principal()
+    if not deposito_orm:
         raise HTTPException(status_code=404, detail="Nenhum depósito cadastrado no banco.")
+    deposito = Coordenada(deposito_orm.latitude, deposito_orm.longitude)
 
-    deposito_coord = Coordenada(deposito.latitude, deposito.longitude)
-
-    pedidos: List[PedidoModel] = [
+    pedidos = [
         PedidoModel(
             id=r.id,
             coordenada=Coordenada(r.latitude, r.longitude),
             peso_kg=r.peso_kg,
             prioridade=r.prioridade,
             descricao=r.descricao or "",
+            horario_pedido=r.criado_em,   # base da janela padrão, se não houver prazo
             janela_fim=r.janela_fim,
         )
         for r in registros
     ]
-
     drone = DroneModel(
         id=drone_orm.id,
         nome=drone_orm.nome,
@@ -127,103 +205,69 @@ async def calcular_rotas_para_pedidos(
         bateria_pct=drone_orm.bateria_pct,
     )
 
-    if vento_ms is not None:
-        v_ms = vento_ms
-    else:
-        v_ms = 0.0
-        if cliente_clima:
-            dados_clima = await asyncio.to_thread(
-                cliente_clima.consultar,
-                deposito.latitude,
-                deposito.longitude,
-            )
-            if dados_clima:
-                v_ms = dados_clima.vento_ms
-                log.info(f"Vento OpenWeatherMap: {v_ms:.1f} m/s")
-                if not dados_clima.operacional:
-                    raise HTTPException(
-                        status_code=422,
-                        detail=f"Condições climáticas impedem o voo. Vento: {v_ms:.1f} m/s",
-                    )
-
-    coords_todos = [p.coordenada for p in pedidos]
-    altitude_voo = await _calcular_altitude_voo_segura(coords_todos)
+    v_ms = await _obter_vento_ms(vento_ms, deposito)
+    altitude_m = await _obter_altitude_voo_m(deposito, [p.coordenada for p in pedidos])
     log.info(
-        "Roteirização: altitude %.1fm | vento %.1f m/s | pedidos=%s",
-        altitude_voo,
-        v_ms,
-        len(pedidos),
+        "Roteirização: %s pedidos | drone %s | vento %.1f m/s | altitude %.0f m",
+        len(pedidos), drone.id, v_ms, altitude_m,
     )
 
-    matriz       = construir_matriz_distancias(
-        pedidos, incluir_deposito=True, deposito=deposito_coord
+    rotas = await asyncio.to_thread(
+        _otimizar, drone, pedidos, v_ms, deposito, deposito_orm.nome, altitude_m, utc_now()
     )
-    pedidos_mapa = {i + 1: p for i, p in enumerate(pedidos)}
-    verificador  = Verificador(drone, pedidos, matriz)
 
-    cw      = ClarkeWright(drone, pedidos, vento_ms=v_ms, deposito=deposito_coord)
-    seqs_cw = cw.resolver()
-
-    seqs_ga   = otimizar_todas_rotas(seqs_cw, verificador, pedidos_mapa, matriz, v_ms)
-    rotas_obj = cw.para_objetos_rota(seqs_ga)
-
-    rotas_response: List[RotaResponse] = []
-
-    for seq, rota in zip(seqs_ga, rotas_obj):
-        metricas = calcular_custo_detalhado(seq, matriz, pedidos_mapa, rota.carga_total_kg, v_ms)
-
-        waypoints = []
-        for wp in rota.waypoints:
-            waypoints.append(WaypointResponse(
-                seq=len(waypoints),
-                latitude=wp.coordenada.latitude,
-                longitude=wp.coordenada.longitude,
-                altitude=altitude_voo,
-                label=wp.label,
-            ))
-
-        rota_id = await rota_repo.criar(
-            drone_id=drone.id,
-            pedido_ids=[p.id for p in rota.pedidos],
-            waypoints=[w.model_dump() for w in waypoints],
-            metricas=metricas,
-            viavel=rota.viavel,
-            geracoes_ga=rota.geracoes_ga,
+    voaveis = [r for r in rotas if r.voavel]
+    nao_atendidos += [
+        PedidoNaoAtendido(pedido_id=p.id, motivo="; ".join(r.restricoes))
+        for r in rotas if not r.voavel for p in r.pedidos
+    ]
+    if not voaveis:
+        raise HTTPException(
+            status_code=422,
+            detail="O drone não consegue atender os pedidos. " + " ".join(
+                f"Pedido #{n.pedido_id}: {n.motivo}." for n in nao_atendidos
+            ),
         )
 
-        await pedido_repo.atualizar_status_lote(
-            ids=[p.id for p in rota.pedidos],
-            status=StatusPedido.CALCULADO,
-            operacao=OperacaoTransicaoPedido.ROTAS_CALCULAR,
-            rota_id=rota_id,
+    respostas = [await _persistir_rota(db, drone.id, rota) for rota in voaveis]
+    return _montar_resposta(respostas, nao_atendidos, deposito_orm.nome)
+
+
+def _validar_drone_para_calculo(drone: Any, drone_id: str, forcar_recalc: bool) -> None:
+    if not drone:
+        raise HTTPException(status_code=404, detail=f"Drone '{drone_id}' não encontrado.")
+    if drone.status in _STATUS_EM_MISSAO:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Drone '{drone_id}' está '{drone.status}' e não pode "
+                "receber recálculo enquanto houver missão ativa."
+            ),
+        )
+    if drone.status != "aguardando" and not forcar_recalc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Drone '{drone_id}' está '{drone.status}'. Use forcar_recalc=true para forçar.",
         )
 
-        rotas_response.append(RotaResponse(
-            id=rota_id,
-            drone_id=drone.id,
-            pedido_ids=[p.id for p in rota.pedidos],
-            waypoints=waypoints,
-            distancia_km=metricas["distancia_km"],
-            tempo_min=metricas["tempo_min"],
-            energia_wh=metricas["energia_wh"],
-            carga_kg=metricas["carga_kg"],
-            custo=metricas["custo_total"],
-            viavel=rota.viavel,
-            geracoes_ga=rota.geracoes_ga,
-            criada_em=utc_now(),
-            status="calculada",
-        ))
 
+def _montar_resposta(
+    rotas: List[RotaResponse],
+    nao_atendidos: List[PedidoNaoAtendido],
+    deposito_nome: str,
+) -> RoteirizarResponse:
+    atendidos = sum(len(r.pedido_ids) for r in rotas)
+    mensagem = f"{atendidos} pedidos distribuídos em {len(rotas)} voo(s). Depósito: {deposito_nome}."
+    if nao_atendidos:
+        mensagem += f" {len(nao_atendidos)} pedido(s) não atendido(s)."
     return RoteirizarResponse(
         sucesso=True,
-        rotas=rotas_response,
-        total_voos=len(rotas_response),
-        distancia_total_km=sum(r.distancia_km for r in rotas_response),
-        tempo_total_min=sum(r.tempo_min for r in rotas_response),
-        energia_total_wh=sum(r.energia_wh for r in rotas_response),
-        mensagem=(
-            f"{len(pedidos)} pedidos distribuídos em {len(rotas_response)} voo(s). "
-            f"Depósito: {deposito.nome}."
-        ),
+        rotas=rotas,
+        total_voos=len(rotas),
+        distancia_total_km=sum(r.distancia_km for r in rotas),
+        tempo_total_min=sum(r.tempo_min for r in rotas),
+        energia_total_wh=sum(r.energia_wh for r in rotas),
+        mensagem=mensagem,
+        pedidos_nao_atendidos=nao_atendidos,
         calculado_em=utc_now(),
     )

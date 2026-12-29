@@ -15,9 +15,9 @@ load_dotenv()
 DRONE_CAPACIDADE_MAX_KG  = 2.0        # Carga máxima transportável (kg)
 DRONE_AUTONOMIA_MAX_KM   = 10.0       # Alcance máximo com bateria cheia (km)
 DRONE_VELOCIDADE_MS      = 10.0       # Velocidade de cruzeiro (m/s) ≈ 36 km/h
-DRONE_VELOCIDADE_KMH     = DRONE_VELOCIDADE_MS * 3.6
 DRONE_TEMPO_POUSO_S      = 30         # Tempo de pouso/decolagem por waypoint (s)
-DRONE_ALTITUDE_VOO_M     = 50.0       # Altitude padrão de voo (m)
+DRONE_ALTITUDE_VOO_M     = 50.0       # Altitude padrão de voo, relativa ao depósito (m)
+DRONE_MARGEM_TERRENO_M   = 30.0       # Folga mínima sobre o ponto mais alto da rota (m)
 DRONE_BATERIA_MINIMA     = 0.20       # Limiar de retorno de emergência (20%)
 DRONE_CONSUMO_BASE_WH_KM = 15.0       # Consumo base: 15 Wh por km (sem carga)
 DRONE_MARGEM_CARGA       = 0.10       # Margem de segurança de carga (10%)
@@ -43,6 +43,7 @@ GA_JANELA_CONVERGENCIA   = 50         # Gerações sem melhora para parada antec
 GA_PENALIDADE_CAPACIDADE = 10_000     # Penalidade por violação de capacidade
 GA_PENALIDADE_AUTONOMIA  = 10_000     # Penalidade por violação de autonomia
 GA_PENALIDADE_PRIORIDADE = 5_000      # Penalidade por violação de janela de tempo
+GA_PENALIDADE_VENTO      = 10_000     # Penalidade por vento acima do limite
 
 # -----------------------------------------------------------------------------
 # FUNÇÃO DE CUSTO — Pesos multi-objetivo (devem somar 1.0)
@@ -97,12 +98,13 @@ MAVLINK_CICLO_TELEM_S = 2     # Intervalo do loop de telemetria (s)
 SIMULACAO_VOO_HABILITADA = (
     os.getenv("SIMULACAO_VOO_HABILITADA", "true").lower() == "true"
 )
-SIMULACAO_TEMPO_MULTIPLICADOR = float(
-    os.getenv("SIMULACAO_TEMPO_MULTIPLICADOR", "1")
+# Velocidade usada quando o despacho não informa uma (a tela sempre informa).
+# 1 = tempo real; 5 = a missão simulada transcorre cinco vezes mais rápido.
+SIMULACAO_TEMPO_MULTIPLICADOR = max(
+    0.1, float(os.getenv("SIMULACAO_TEMPO_MULTIPLICADOR", "1"))
 )
-SIMULACAO_INTERVALO_MIN_S = float(
-    os.getenv("SIMULACAO_INTERVALO_MIN_S", "2")
-)
+# Segundos reais entre dois quadros de telemetria simulada.
+SIMULACAO_INTERVALO_S = max(0.2, float(os.getenv("SIMULACAO_INTERVALO_S", "2")))
 
 # -----------------------------------------------------------------------------
 # API METEOROLÓGICA (OpenWeatherMap)
@@ -113,8 +115,8 @@ CLIMA_API_URL     = "https://api.openweathermap.org/data/2.5/weather"
 CLIMA_CACHE_TTL_S = 300       # Cache de 5 minutos para dados de vento
 
 # -----------------------------------------------------------------------------
-# DEPÓSITO CENTRAL — sobrescrito em runtime pelo banco na inicialização
-# Valores padrão usados apenas se o banco não retornar um depósito.
+# DEPÓSITO CENTRAL — valores padrão para uso sem banco (testes e scripts)
+# O servidor e o main.py sempre usam a farmácia com deposito=true do banco.
 # -----------------------------------------------------------------------------
 
 DEPOSITO_LATITUDE  = -19.9167   # Belo Horizonte - MG (fallback)

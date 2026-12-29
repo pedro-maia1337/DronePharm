@@ -6,17 +6,14 @@ from __future__ import annotations
 
 import logging
 
+from fastapi import HTTPException
+
 from bd.database import AsyncSessionLocal
 from bd.repositories.pedido_repo import PedidoRepository
 from bd.repositories.drone_repo import DroneRepository
 from domain.pedido_estado import StatusPedido
 
 log = logging.getLogger(__name__)
-
-
-def _eh_resposta_http_starlette(exc: BaseException) -> bool:
-    """Detecta HTTPException do Starlette/FastAPI sem import obrigatório."""
-    return getattr(exc, "status_code", None) is not None and hasattr(exc, "detail")
 
 
 async def executar_orquestracao_novo_pedido(pedido_id: int) -> None:
@@ -63,18 +60,9 @@ async def executar_orquestracao_novo_pedido(pedido_id: int) -> None:
                 pedido_id,
                 drone.id,
             )
-        except Exception as exc:
+        except HTTPException as exc:
             await session.rollback()
-            if _eh_resposta_http_starlette(exc):
-                log.warning(
-                    "Orquestração pedido %s não concluída: %s",
-                    pedido_id,
-                    getattr(exc, "detail", exc),
-                )
-            else:
-                log.exception("Orquestração: falha inesperada no pedido %s.", pedido_id)
-
-
-async def tarefa_background_orquestrar_pedido(pedido_id: int) -> None:
-    """Entrada para FastAPI BackgroundTasks."""
-    await executar_orquestracao_novo_pedido(pedido_id)
+            log.warning("Orquestração do pedido %s não concluída: %s", pedido_id, exc.detail)
+        except Exception:
+            await session.rollback()
+            log.exception("Orquestração: falha inesperada no pedido %s.", pedido_id)

@@ -1,96 +1,134 @@
 # =============================================================================
-# docker-compose.yml — DronePharm v2.0
+# docker-compose.yml — DronePharm (ambiente local completo)
 #
-# Serviços:
-#   api      → FastAPI DronePharm (porta 8000) — conecta ao Azure PostgreSQL
-#   pgadmin  → Interface web para administrar o banco (porta 5050) [opcional]
-#
-# Configuração:
-#   Copie .env.example para .env e preencha as credenciais do Azure:
-#     AZURE_PG_HOST, AZURE_PG_USER, AZURE_PG_PASSWORD, AZURE_PG_DATABASE
+#   db        PostgreSQL 16 + PostGIS   localhost:5433
+#   api       FastAPI                   http://localhost:8000/docs
+#   frontend  React + nginx             http://localhost:8080
+#   pgadmin   opcional                  http://localhost:5050
 #
 # Uso:
-#   docker compose up api          # sobe só a API
-#   docker compose up -d api       # modo daemon
-#   docker compose down            # para
+#   git submodule update --init         # baixa o frontend (uma vez, após clonar)
+#   docker compose up -d --build        # sobe db + api + frontend
+#   docker compose exec db psql -U dronepharm -d dronepharm -f /seed.sql
+#   docker compose --profile tools up -d    # inclui o pgAdmin
+#   docker compose down                 # para (os dados ficam no volume)
 #
-# Acesso:
-#   API:     http://localhost:8000
-#   Docs:    http://localhost:8000/docs
-#   pgAdmin: http://localhost:5050  (com --profile tools)
+# As variáveis AZURE_PG_* do .env NÃO são usadas aqui: a API usa o serviço db.
+# As portas são publicadas só em 127.0.0.1 (acesso apenas desta máquina).
 # =============================================================================
 
 services:
 
-  # ── API DronePharm — conecta diretamente ao Azure PostgreSQL ─────────────────
+  # ── Banco local ──────────────────────────────────────────────────────────────
+  db:
+    image: postgis/postgis:16-3.4-alpine
+    container_name: dronepharm-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER:     dronepharm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dronepharm}
+      POSTGRES_DB:       dronepharm
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"   # 5433: não conflita com Postgres do Windows
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./docker/db/seed.sql:/seed.sql:ro
+    networks:
+      - dronepharm-net
+    healthcheck:
+      # -h 127.0.0.1: só fica saudável depois que a inicialização termina
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U dronepharm -d dronepharm"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # ── API ──────────────────────────────────────────────────────────────────────
   api:
     build:
       context: .
       dockerfile: docker/Dockerfile
       target: runner
-    image: dronepharm-api:2.0.0
+    image: dronepharm-api:2.1.0
     container_name: dronepharm-api
     restart: unless-stopped
-    environment:
-      # Credenciais Azure PostgreSQL — lidas do .env
-      AZURE_PG_HOST:     ${AZURE_PG_HOST}
-      AZURE_PG_PORT:     ${AZURE_PG_PORT:-5432}
-      AZURE_PG_USER:     ${AZURE_PG_USER}
-      AZURE_PG_PASSWORD: ${AZURE_PG_PASSWORD}
-      AZURE_PG_DATABASE: ${AZURE_PG_DATABASE:-dronepharm}
-      AZURE_PG_SSL:      ${AZURE_PG_SSL:-require}
-
-      # API Keys externas
-      OPENWEATHER_API_KEY: ${OPENWEATHER_API_KEY:-}
-
-      # MAVLink (sem USB no Docker)
-      MAVLINK_PORTA: ${MAVLINK_PORTA:-/dev/null}
-      MAVLINK_BAUD:  ${MAVLINK_BAUD:-57600}
-
-      # Servidor
-      SERVER_HOST: 0.0.0.0
-      SERVER_PORT: 8000
-      PYTHONUNBUFFERED: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env            # tokens, CORS, rate limit, OpenWeather...
+    environment:        # tem precedência sobre o .env
+      DATABASE_URL:      ""
+      AZURE_PG_HOST:     db
+      AZURE_PG_PORT:     5432
+      AZURE_PG_USER:     dronepharm
+      AZURE_PG_PASSWORD: ${POSTGRES_PASSWORD:-dronepharm}
+      AZURE_PG_DATABASE: dronepharm
+      AZURE_PG_SSL:      disable
+      MAVLINK_PORTA:     /dev/null      # sem USB no Docker
+      SERVER_HOST:       0.0.0.0
+      SERVER_PORT:       8000
     ports:
-      - "${API_PORT:-8000}:8000"
-    volumes:
-      - ./output:/app/output
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     networks:
       - dronepharm-net
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 30s
+      interval: 10s
       timeout: 10s
       retries: 5
       start_period: 40s
 
-  # ── pgAdmin (opcional) ───────────────────────────────────────────────────────
+  # ── Frontend (submódulo ./frontend) ──────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: ../docker/frontend/Dockerfile
+    image: dronepharm-frontend:local
+    container_name: dronepharm-frontend
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      REST_ADMIN_TOKEN: ${REST_ADMIN_TOKEN:-}
+      NGINX_ENVSUBST_FILTER: "^REST_ADMIN_TOKEN$$"
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:80"
+    volumes:
+      - ./docker/frontend/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    networks:
+      - dronepharm-net
+
+  # ── pgAdmin (opcional: --profile tools) ──────────────────────────────────────
   pgadmin:
     image: dpage/pgadmin4:latest
     container_name: dronepharm-pgadmin
     restart: unless-stopped
     profiles:
-      - tools           # só sobe com: docker compose --profile tools up
+      - tools
+    depends_on:
+      db:
+        condition: service_healthy
     environment:
-      PGADMIN_DEFAULT_EMAIL:    ${PGADMIN_DEFAULT_EMAIL:-admin@dronepharm.local}
-      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:?defina PGADMIN_DEFAULT_PASSWORD no .env para usar o pgAdmin}
+      PGADMIN_DEFAULT_EMAIL:    ${PGADMIN_DEFAULT_EMAIL:-admin@example.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-dronepharm}
       PGADMIN_LISTEN_PORT:      5050
+      PGADMIN_CONFIG_ALLOW_SPECIAL_EMAIL_DOMAINS: "['local']"   # aceita e-mail @*.local
     ports:
-      - "${PGADMIN_PORT:-5050}:5050"
+      - "127.0.0.1:${PGADMIN_PORT:-5050}:5050"
     volumes:
       - pgadmin-data:/var/lib/pgadmin
       - ./docker/pgadmin/servers.json:/pgadmin4/servers.json:ro
     networks:
       - dronepharm-net
 
-
-# ── Volumes ───────────────────────────────────────────────────────────────────
 volumes:
+  db-data:
+    name: dronepharm-db-data
   pgadmin-data:
     name: dronepharm-pgadmin-data
 
-
-# ── Rede ──────────────────────────────────────────────────────────────────────
 networks:
   dronepharm-net:
     name: dronepharm-network

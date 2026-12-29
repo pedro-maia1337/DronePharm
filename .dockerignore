@@ -70,3 +70,7 @@ temp/
 
 # Dados de exemplo (não obrigatórios para execução)
 data/
+
+
+# Frontend (tem imagem própria)
+frontend/

@@ -8,31 +8,16 @@
 # ─────────────────────────────────────────────────────────────────────────────
 FROM python:3.11-slim AS builder
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
-        gcc \
-        g++ \
-        libpq-dev \
-        libgeos-dev \
-        libproj-dev \
-        libgdal-dev \
-        gdal-bin \
-        libgdal-dev \
-        python3-dev \
-        pkg-config \
-        curl \
+# Compilador necessário apenas para o deap 1.4.1 (não tem wheel)
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
 COPY requirements.txt .
 
-# Instala as dependências — numpy/scipy/shapely primeiro para evitar conflitos
-RUN pip install --upgrade pip setuptools wheel && \
-    pip install --no-cache-dir numpy==1.26.4 && \
-    pip install --no-cache-dir scipy==1.13.0 && \
-    pip install --no-cache-dir shapely==2.0.4 && \
-    pip install --no-cache-dir -r requirements.txt
+# As demais dependências usam wheels prontos (dispensa GDAL, GEOS e PROJ aqui)
+RUN pip install --no-cache-dir --only-binary=:all: --no-binary=deap -r requirements.txt
 
 
 # ─────────────────────────────────────────────────────────────────────────────

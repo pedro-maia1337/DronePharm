@@ -19,6 +19,7 @@ O projeto resultou em artigo aceito na conferência internacional **NetMob 2026*
 - [Como funciona](#como-funciona)
 - [Modelo de otimização](#modelo-de-otimização)
 - [Arquitetura](#arquitetura)
+- [Como executar](#como-executar)
 - [Stack](#stack)
 - [Decisões técnicas](#decisões-técnicas)
 - [Limitações e próximos passos](#limitações-e-próximos-passos)
@@ -160,6 +161,28 @@ flowchart TB
 ### Interfaces
 
 A API REST (`/api/v1`) cobre pedidos, rotas, drones, frota, farmácias, telemetria, monitoramento, clima, mapa, histórico e logs. Os canais WebSocket transmitem telemetria (global ou por drone), alertas, situação da frota e eventos de pedidos.
+
+## Como executar
+
+Requisitos: Git e Docker Desktop em execução.
+
+```bash
+git submodule update --init              # baixa o frontend em ./frontend
+cp .env.example .env                     # apenas se ainda não existir; troque os tokens
+docker compose up -d --build             # banco, API e frontend
+docker compose exec db psql -U dronepharm -d dronepharm -f /seed.sql   # depósito e drone de exemplo
+```
+
+| Serviço | Endereço |
+|---|---|
+| Dashboard | http://localhost:8080 |
+| API (Swagger) | http://localhost:8000/docs |
+| PostgreSQL | `localhost:5433`, banco e usuário `dronepharm`, senha `dronepharm` (ou `POSTGRES_PASSWORD`) |
+| pgAdmin (opcional) | http://localhost:5050, com `docker compose --profile tools up -d` |
+
+`docker compose down` para os serviços e preserva os dados; `docker compose down -v` **apaga o banco**.
+
+O proxy do dashboard autentica as chamadas com o token de administração. Por isso, as portas são publicadas apenas em `127.0.0.1`.
 
 ## Stack
 
